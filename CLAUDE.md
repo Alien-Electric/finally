@@ -1,0 +1,48 @@
+# finally
+
+A localhost process-supervisor for agent-CLI terminal tabs. Binds `127.0.0.1`, serves an HTTP JSON API + one dynamic tab page, and supervises child processes (tmux + ttyd) with explicit, test-backed guarantees.
+
+## Preconditions
+
+Required on this machine (install once):
+```bash
+brew install tmux ttyd go
+```
+
+Note: `brew autoremove` (triggered by `brew install ttyd`) can remove `go` — run `brew install go` to re-mark it install-on-request. Optional: `export HOMEBREW_NO_INSTALL_CLEANUP=1`.
+
+All three are confirmed present on this machine.
+
+## Usage
+
+See **[USAGE.md](USAGE.md)** for full instructions — commands, server flags, the HTTP
+API, and copy/paste recipes for running one agent or a debate phase 0. The same text is
+printed by `finally` (no args) and `finally --help` (it is embedded into the binary).
+
+## Build & Deploy
+
+```bash
+make build && ./finally check
+make install   # symlink ./finally into ~/.local/bin (rebuilds update it automatically)
+```
+
+Run as a server (read-only tabs by default; `--interactive` to type in them):
+```bash
+./finally server &
+curl -s http://127.0.0.1:8088/check | jq
+```
+
+## Testing
+
+```bash
+make test              # unit suite (hermetic, no tmux/ttyd needed)
+make test-integration  # real tmux + ttyd (fails loud if either missing)
+```
+
+## Architecture
+
+- **Language:** Go, flat `package main`
+- **Substrate:** shells out to `tmux -L finally` + `ttyd`; no hand-written terminal server
+- **Port range:** `7681–7780` (configurable)
+- **Restart policy:** ttyd auto-restart with linear backoff; tmux death = report-only
+- **Seam:** `Commander` interface makes the supervisor pure-testable against a fake

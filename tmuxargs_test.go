@@ -1,0 +1,174 @@
+package main
+
+import "testing"
+
+func TestTmuxArgs_NamespaceExactTargets(t *testing.T) {
+	args := tmuxNewSessionArgs("finally-s1", "", nil)
+	if len(args) < 6 {
+		t.Fatalf("expected at least 6 args, got %d: %v", len(args), args)
+	}
+	if args[0] != "-L" || args[1] != "finally" {
+		t.Errorf("missing -L finally namespace: %v", args)
+	}
+	if args[3] != "-d" || args[4] != "-s" || args[5] != "finally-s1" {
+		t.Errorf("missing -d -s finally-s1: %v", args)
+	}
+	if !hasArgSequence(args, "-x", "200") || !hasArgSequence(args, "-y", "50") {
+		t.Errorf("expected large tmux geometry from study prototype: %v", args)
+	}
+}
+
+func TestTmuxArgs_NewSessionEnvAndCwd(t *testing.T) {
+	args := tmuxNewSessionArgs("finally-s1", "/tmp", []string{"FOO=bar", "BAZ=qux"})
+	found := 0
+	for _, a := range args {
+		if a == "-e" {
+			found++
+		}
+	}
+	if found != 2 {
+		t.Errorf("expected 2 -e flags, got %d: %v", found, args)
+	}
+	hasCwd := false
+	for _, a := range args {
+		if a == "-c" {
+			hasCwd = true
+			break
+		}
+	}
+	if !hasCwd {
+		t.Error("expected -c flag for cwd")
+	}
+}
+
+func TestTmuxArgs_SendKeysLiteral(t *testing.T) {
+	args := tmuxSendKeysLiteralArgs("finally-s1", "claude")
+	hasTarget := false
+	hasLiteral := false
+	for _, a := range args {
+		if a == "=finally-s1:0.0" {
+			hasTarget = true
+		}
+		if a == "-l" {
+			hasLiteral = true
+		}
+	}
+	if !hasTarget || !hasLiteral {
+		t.Errorf("expected =finally-s1:0.0 target and -l literal: %v", args)
+	}
+}
+
+func TestTmuxArgs_SendEnter(t *testing.T) {
+	args := tmuxSendEnterArgs("finally-s1")
+	if len(args) < 4 {
+		t.Fatalf("expected at least 4 args, got %d: %v", len(args), args)
+	}
+	if args[len(args)-1] != "Enter" {
+		t.Errorf("expected last arg Enter, got %s", args[len(args)-1])
+	}
+}
+
+func TestTmuxArgs_CaptureVisible(t *testing.T) {
+	args := tmuxCaptureVisibleArgs("finally-s1")
+	for _, a := range args {
+		if a == "-S" {
+			t.Errorf("readiness capture must not request scrollback (-S); alt-screen TUIs have none: %v", args)
+		}
+	}
+	if args[len(args)-1] != tmuxPaneTarget("finally-s1") {
+		t.Errorf("expected pane target last, got %s", args[len(args)-1])
+	}
+}
+
+func TestTmuxArgs_HasSession(t *testing.T) {
+	args := tmuxHasSessionArgs("finally-s1")
+	hasTarget := false
+	for _, a := range args {
+		if a == "=finally-s1" {
+			hasTarget = true
+		}
+	}
+	if !hasTarget {
+		t.Errorf("expected =finally-s1 target in has-session: %v", args)
+	}
+}
+
+func TestTmuxArgs_KillSessionExact(t *testing.T) {
+	args := tmuxKillSessionArgs("finally-s1")
+	hasTarget := false
+	for _, a := range args {
+		if a == "=finally-s1" {
+			hasTarget = true
+		}
+	}
+	if !hasTarget {
+		t.Errorf("expected =finally-s1 target in kill-session: %v", args)
+	}
+}
+
+func TestTtydArgs_LocalhostBind(t *testing.T) {
+	args := ttydSpawnArgs(7681, "finally-s1", false)
+	hasIP := false
+	for _, a := range args {
+		if a == "127.0.0.1" {
+			hasIP = true
+		}
+	}
+	if !hasIP {
+		t.Errorf("expected 127.0.0.1 in ttyd args: %v", args)
+	}
+}
+
+func TestTtydArgs_ReadOnly(t *testing.T) {
+	args := ttydSpawnArgs(7681, "finally-s1", false)
+	if hasArg(args, "-W") {
+		t.Errorf("did not expect ttyd -W write mode in observer args: %v", args)
+	}
+	if !hasArg(args, "-r") {
+		t.Errorf("expected tmux attach -r read-only mode: %v", args)
+	}
+}
+
+func TestTtydArgs_Writable(t *testing.T) {
+	args := ttydSpawnArgs(7681, "finally-s1", true)
+	if !hasArg(args, "-W") {
+		t.Errorf("writable mode must pass ttyd -W: %v", args)
+	}
+	if hasArg(args, "-r") {
+		t.Errorf("writable mode must not attach read-only (-r): %v", args)
+	}
+	if !hasArg(args, "=finally-s1") {
+		t.Errorf("expected attach target: %v", args)
+	}
+}
+
+func TestTtydArgs_AttachExactTarget(t *testing.T) {
+	args := ttydSpawnArgs(7681, "finally-s1", false)
+	if !hasArg(args, "=finally-s1") {
+		t.Errorf("expected =finally-s1 attach target: %v", args)
+	}
+	if !hasArgSequence(args, "-t", "fontSize=13") {
+		t.Errorf("expected study font size option: %v", args)
+	}
+	if !hasArgSequence(args, "-t", `theme={"background":"#000000"}`) {
+		t.Errorf("expected study terminal theme option: %v", args)
+	}
+}
+
+func hasArg(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasArgSequence(args []string, first, second string) bool {
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == first && args[i+1] == second {
+			return true
+		}
+	}
+	return false
+}
