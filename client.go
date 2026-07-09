@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -171,6 +173,29 @@ func (c *apiClient) sessions() ([]statusView, error) {
 	return wrap.Sessions, nil
 }
 
+// serverStatus is the /status payload: every session plus server-level facts
+// (the boot id and whether browser tabs are writable / interactive).
+type serverStatus struct {
+	Sessions []statusView `json:"sessions"`
+	BootID   string       `json:"boot_id"`
+	Writable bool         `json:"writable"`
+}
+
+func (c *apiClient) status() (serverStatus, error) {
+	data, code, err := c.do("GET", "/status", nil)
+	if err != nil {
+		return serverStatus{}, err
+	}
+	if code != 200 {
+		return serverStatus{}, fmt.Errorf("status failed: %s", strings.TrimSpace(string(data)))
+	}
+	var st serverStatus
+	if err := json.Unmarshal(data, &st); err != nil {
+		return serverStatus{}, err
+	}
+	return st, nil
+}
+
 func (c *apiClient) create(name, cmd, cwd string, env map[string]string) (statusView, error) {
 	body := map[string]any{"name": name, "cmd": cmd, "cwd": cwd}
 	if len(env) > 0 {
@@ -190,16 +215,58 @@ func (c *apiClient) create(name, cmd, cwd string, env map[string]string) (status
 	return v, nil
 }
 
-func (c *apiClient) prompt(id, content string) error {
+// prompt sends content + Enter to a session. Unless noVerify is set, the server
+// verifies the text landed in the pane and resends on drop; the returned attempt count
+// is which try landed (>1 means an earlier send was silently dropped, e.g. codex's
+// startup update-check refusing stdin).
+func (c *apiClient) prompt(id, content string, noVerify bool) (int, error) {
 	body := map[string]any{"text": content, "enter": true}
+	if noVerify {
+		body["no_verify"] = true
+	}
 	data, code, err := c.do("POST", "/sessions/"+id+"/keys", body)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if code != 200 {
-		return fmt.Errorf("prompt failed: %s", strings.TrimSpace(string(data)))
+		return 0, fmt.Errorf("prompt failed: %s", strings.TrimSpace(string(data)))
 	}
-	return nil
+	var wrap struct {
+		Attempts int `json:"attempts"`
+	}
+	json.Unmarshal(data, &wrap)
+	return wrap.Attempts, nil
+}
+
+// capture fetches a session's current pane content. lines > 0 limits to the last N
+// lines; history includes the scrollback. Both are passed as query params so the
+// server does the tmux capture and trimming.
+func (c *apiClient) capture(id string, lines int, history bool) (string, error) {
+	q := url.Values{}
+	if lines > 0 {
+		q.Set("lines", strconv.Itoa(lines))
+	}
+	if history {
+		q.Set("history", "true")
+	}
+	path := "/sessions/" + id + "/capture"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	data, code, err := c.do("GET", path, nil)
+	if err != nil {
+		return "", err
+	}
+	if code != 200 {
+		return "", fmt.Errorf("capture failed: %s", strings.TrimSpace(string(data)))
+	}
+	var wrap struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(data, &wrap); err != nil {
+		return "", err
+	}
+	return wrap.Content, nil
 }
 
 func (c *apiClient) delete(id string) error {
@@ -215,14 +282,53 @@ func (c *apiClient) delete(id string) error {
 
 // --- printing ---
 
+// tmuxHandle is the exact `tmux -L <socket> ... -t <session>` coordinates for a
+// session, rendered as tmux:<socket>:<session> so scripts can drive the pane
+// without guessing. Empty when the view carries no tmux fields (e.g. a bare view).
+func tmuxHandle(v statusView) string {
+	if v.TmuxSession == "" {
+		return ""
+	}
+	return fmt.Sprintf("tmux:%s:%s", v.TmuxSocket, v.TmuxSession)
+}
+
 func printSession(prefix string, v statusView) {
-	fmt.Printf("%s%s  [%s]  %s/%s  %s\n", prefix, v.Name, v.ID, v.Status, v.Readiness, v.URL)
+	line := fmt.Sprintf("%s%s  [%s]  %s/%s  %s", prefix, v.Name, v.ID, v.Status, v.Readiness, v.URL)
+	if h := tmuxHandle(v); h != "" {
+		line += "  " + h
+	}
+	fmt.Println(line)
 }
 
 func printSessions(views []statusView) {
 	for _, v := range views {
 		printSession("  ", v)
 	}
+}
+
+// renderStatus formats the server status line (up, mode, boot id) followed by
+// every session, for `finally status`. Called only after a successful fetch, so
+// the server is known up.
+func renderStatus(base string, st serverStatus) string {
+	mode := "read-only"
+	if st.Writable {
+		mode = "interactive"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "finally server: up on %s  (%s, boot %s)\n", base, mode, st.BootID)
+	if len(st.Sessions) == 0 {
+		b.WriteString("  no sessions\n")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "  %d session(s):\n", len(st.Sessions))
+	for _, v := range st.Sessions {
+		fmt.Fprintf(&b, "  %s  [%s]  %s/%s  %s", v.Name, v.ID, v.Status, v.Readiness, v.URL)
+		if h := tmuxHandle(v); h != "" {
+			fmt.Fprintf(&b, "  %s", h)
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 func fail(msg string) {
@@ -234,9 +340,11 @@ func fail(msg string) {
 
 // runRunCommand implements `finally run <cmd> [--name N] [--new]`.
 func runRunCommand(args []string) {
+	launchDir, _ := os.Getwd()
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	name := fs.String("name", "", "Session name (default <cmd>-<2 random chars>, e.g. grok-3K)")
 	newSession := fs.Bool("new", false, "Always create a new session")
+	dir := fs.StringP("dir", "d", launchDir, "Working directory the agent runs in (its cwd). Defaults to the folder finally was launched from")
 	envKeys := fs.StringSliceP("env", "e", nil, "Env var name(s) to forward from your shell into the agent (repeatable or comma-separated)")
 	port := fs.IntP("port", "p", 8088, "Supervisor HTTP port")
 	token := fs.StringP("token", "t", "", "Bearer token if the server requires one")
@@ -244,7 +352,10 @@ func runRunCommand(args []string) {
 
 	cmd := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if cmd == "" {
-		fail("usage: finally run <cmd> [--name NAME] [--new]   (e.g. finally run grok)")
+		fail("usage: finally run <seat> [--name NAME] [--new]   (e.g. finally run grok)")
+	}
+	if strings.ContainsAny(cmd, " \t") {
+		fail("finally run takes a bare seat name (e.g. `finally run grok`), not launch flags. Each agent runs in its own configured mode; for a custom launch command use the HTTP API directly.")
 	}
 	typ := seatType(cmd)
 
@@ -270,13 +381,13 @@ func runRunCommand(args []string) {
 	for _, k := range missing {
 		fmt.Fprintf(os.Stderr, "finally: warning: $%s not set in your shell — not forwarded\n", k)
 	}
-	cwd, _ := os.Getwd()
-	v, err := client.create(sessionName, cmd, cwd, env)
+	v, err := client.create(sessionName, cmd, *dir, env)
 	if err != nil {
 		fail(err.Error())
 	}
 	fmt.Println("created:")
 	printSession("  ", v)
+	fmt.Printf("  cwd: %s\n", *dir)
 	if len(env) > 0 {
 		keys := make([]string, 0, len(env))
 		for k := range env {
@@ -286,11 +397,33 @@ func runRunCommand(args []string) {
 	}
 }
 
+// runStatusCommand implements `finally status`: server status + every session.
+func runStatusCommand(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	port := fs.IntP("port", "p", 8088, "Supervisor HTTP port")
+	token := fs.StringP("token", "t", "", "Bearer token if the server requires one")
+	jsonOut := fs.BoolP("json", "j", false, "Output raw JSON instead of the text summary")
+	fs.Parse(args)
+
+	client := newAPIClient(*port, *token)
+	st, err := client.status()
+	if err != nil {
+		fail(err.Error())
+	}
+	if *jsonOut {
+		buf, _ := json.MarshalIndent(st, "", "  ")
+		fmt.Println(string(buf))
+		return
+	}
+	fmt.Print(renderStatus(fmt.Sprintf("http://127.0.0.1:%d", *port), st))
+}
+
 // runPromptCommand implements `finally prompt [seat-type] --name N --content C`.
 func runPromptCommand(args []string) {
 	fs := flag.NewFlagSet("prompt", flag.ExitOnError)
 	name := fs.String("name", "", "Exact session name to prompt")
 	content := fs.String("content", "", "Prompt text to send (required)")
+	noVerify := fs.Bool("no-verify", false, "Fire-and-forget: skip verify-after-send. Use for menu answers (e.g. --content 2) that don't echo as text")
 	port := fs.IntP("port", "p", 8088, "Supervisor HTTP port")
 	token := fs.StringP("token", "t", "", "Bearer token if the server requires one")
 	fs.Parse(args)
@@ -312,10 +445,48 @@ func runPromptCommand(args []string) {
 	if err != nil {
 		fail(err.Error())
 	}
-	if err := client.prompt(id, *content); err != nil {
+	attempts, err := client.prompt(id, *content, *noVerify)
+	if err != nil {
 		fail(err.Error())
 	}
-	fmt.Printf("sent to %s\n", id)
+	if attempts > 1 {
+		fmt.Printf("sent to %s (attempt %d)\n", id, attempts)
+	} else {
+		fmt.Printf("sent to %s\n", id)
+	}
+}
+
+// runCaptureCommand implements `finally capture [seat-type] --name N`. Same
+// targeting as prompt: a seat-type positional captures the ONLY open session of
+// that type and refuses if there are several; --name captures an exact session.
+func runCaptureCommand(args []string) {
+	fs := flag.NewFlagSet("capture", flag.ExitOnError)
+	name := fs.String("name", "", "Exact session name to capture")
+	lines := fs.IntP("lines", "n", 0, "Only the last N lines (default: full visible pane)")
+	history := fs.Bool("history", false, "Include scrollback, not just the visible pane")
+	port := fs.IntP("port", "p", 8088, "Supervisor HTTP port")
+	token := fs.StringP("token", "t", "", "Bearer token if the server requires one")
+	fs.Parse(args)
+
+	positional := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if positional != "" && *name != "" {
+		fail("pass either a seat-type arg (e.g. `finally capture grok`) or --name, not both")
+	}
+
+	client := newAPIClient(*port, *token)
+	views, err := client.sessions()
+	if err != nil {
+		fail(err.Error())
+	}
+	id, err := resolveTargetSession(views, positional, *name)
+	if err != nil {
+		fail(err.Error())
+	}
+	out, err := client.capture(id, *lines, *history)
+	if err != nil {
+		fail(err.Error())
+	}
+	fmt.Print(out)
 }
 
 // runStopCommand implements `finally stop [seat-type] --name N`. Same targeting

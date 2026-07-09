@@ -43,6 +43,7 @@ type Session struct {
 	Readiness    Readiness
 	ReadyMarker  string
 	CreatedAt    time.Time
+	TerminalAt   time.Time
 	generation   int64
 }
 
@@ -107,21 +108,25 @@ type statusView struct {
 	LastRestart   *string   `json:"last_restart"`
 	LastError     string    `json:"last_error"`
 	NextRestartAt *string   `json:"next_restart_at"`
+	TmuxSocket    string    `json:"tmux_socket"`
+	TmuxSession   string    `json:"tmux_session"`
 }
 
 func statusViewFromSession(s *Session) statusView {
 	v := statusView{
-		ID:        s.ID,
-		Name:      s.Name,
-		Cmd:       s.Cmd,
-		TmuxAlive: s.TmuxAlive(),
-		TtydAlive: s.TtydAlive(),
-		Port:      s.Port,
-		URL:       fmt.Sprintf("http://127.0.0.1:%d", s.Port),
-		Status:    s.Status,
-		Readiness: s.Readiness,
-		Restarts:  s.Restarts,
-		LastError: s.LastError,
+		ID:          s.ID,
+		Name:        s.Name,
+		Cmd:         s.Cmd,
+		TmuxAlive:   s.TmuxAlive(),
+		TtydAlive:   s.TtydAlive(),
+		Port:        s.Port,
+		URL:         fmt.Sprintf("http://127.0.0.1:%d", s.Port),
+		Status:      s.Status,
+		Readiness:   s.Readiness,
+		Restarts:    s.Restarts,
+		LastError:   s.LastError,
+		TmuxSocket:  tmuxSocket,
+		TmuxSession: tmuxSessionName(s.ID),
 	}
 	if !s.LastRestart.IsZero() {
 		t := s.LastRestart.Format(time.RFC3339)

@@ -268,6 +268,29 @@ func TestIntegration_CreateSession_EndToEnd(t *testing.T) {
 	}
 }
 
+func TestIntegration_CapturePaneRealTmux(t *testing.T) {
+	rc := &RealCommander{}
+	port := integrationFreePort(t, rc)
+	sup := NewSupervisor(rc, port, 1, 1*time.Second, 0, 0, "")
+	defer sup.KillAll()
+	s, err := sup.Create("sh", "echo CAPTUREMARKER123", "", nil, "")
+	if err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := sup.Capture(s.ID, 0, false)
+		if err != nil {
+			t.Fatalf("capture failed: %v", err)
+		}
+		if strings.Contains(out, "CAPTUREMARKER123") {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("captured pane never showed the echoed marker")
+}
+
 func TestIntegration_PortExternallyOccupiedSkipped(t *testing.T) {
 	rc := &RealCommander{}
 	port := integrationFreePort(t, rc)

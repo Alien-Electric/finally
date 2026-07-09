@@ -11,7 +11,7 @@ const tabPageTemplate = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>finally - agent tabs</title>
+<title>Finally - Agent Orchestration</title>
 <style>
   :root { color-scheme: dark; }
   html, body { height: 100%; }

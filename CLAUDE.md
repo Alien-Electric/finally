@@ -26,7 +26,11 @@ make build && ./finally check
 make install   # symlink ./finally into ~/.local/bin (rebuilds update it automatically)
 ```
 
-Run as a server (read-only tabs by default; `--interactive` to type in them):
+**Always `make build` after each completed change + passing test/verification.** USAGE.md
+and the tab-page HTML are embedded into the binary at build time — a stale binary serves
+old help text and an old page title until rebuilt.
+
+Run as a server (interactive tabs by default; `--read-only` for watch-only mirrors):
 ```bash
 ./finally server &
 curl -s http://127.0.0.1:8088/check | jq

@@ -80,6 +80,32 @@ func TestTmuxArgs_CaptureVisible(t *testing.T) {
 	}
 }
 
+func TestTmuxArgs_CapturePaneVisible(t *testing.T) {
+	args := tmuxCapturePaneArgs("finally-s1", false)
+	if args[0] != "-L" || args[1] != tmuxSocket {
+		t.Errorf("missing -L finally namespace: %v", args)
+	}
+	if !hasArg(args, "capture-pane") || !hasArg(args, "-p") {
+		t.Errorf("expected printable capture-pane: %v", args)
+	}
+	if hasArg(args, "-S") {
+		t.Errorf("visible capture must not request scrollback (-S): %v", args)
+	}
+	if args[len(args)-1] != tmuxPaneTarget("finally-s1") {
+		t.Errorf("expected pane target last, got %s", args[len(args)-1])
+	}
+}
+
+func TestTmuxArgs_CapturePaneHistory(t *testing.T) {
+	args := tmuxCapturePaneArgs("finally-s1", true)
+	if !hasArgSequence(args, "-S", "-") {
+		t.Errorf("history capture must request full scrollback (-S -): %v", args)
+	}
+	if args[len(args)-1] != tmuxPaneTarget("finally-s1") {
+		t.Errorf("expected pane target last, got %s", args[len(args)-1])
+	}
+}
+
 func TestTmuxArgs_HasSession(t *testing.T) {
 	args := tmuxHasSessionArgs("finally-s1")
 	hasTarget := false

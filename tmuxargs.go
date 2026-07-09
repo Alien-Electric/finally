@@ -4,6 +4,10 @@ import (
 	"strconv"
 )
 
+// tmuxSocket is the -L socket name every finally tmux command runs on. Exposed as
+// a constant so status/capture can report the exact `tmux -L <socket>` coordinates.
+const tmuxSocket = "finally"
+
 func tmuxSessionName(id string) string {
 	return "finally-" + id
 }
@@ -37,6 +41,17 @@ func tmuxSendEnterArgs(sessionName string) []string {
 // and every session timed out to "slow". The prompt always sits on the visible screen.
 func tmuxCaptureVisibleArgs(sessionName string) []string {
 	return []string{"-L", "finally", "capture-pane", "-p", "-t", tmuxPaneTarget(sessionName)}
+}
+
+// tmuxCapturePaneArgs builds a capture-pane command for `finally capture`. With
+// history it adds -S - so the full scrollback is captured; otherwise only the
+// visible pane is returned (same range the readiness gate reads).
+func tmuxCapturePaneArgs(sessionName string, history bool) []string {
+	args := []string{"-L", tmuxSocket, "capture-pane", "-p"}
+	if history {
+		args = append(args, "-S", "-")
+	}
+	return append(args, "-t", tmuxPaneTarget(sessionName))
 }
 
 func tmuxHasSessionArgs(sessionName string) []string {

@@ -10,7 +10,7 @@ func TestRenderTabPage_EmptyValidHTML(t *testing.T) {
 	if !strings.Contains(html, "<!DOCTYPE html>") {
 		t.Error("missing doctype")
 	}
-	if !strings.Contains(html, "<title>finally") {
+	if !strings.Contains(html, "<title>Finally - Agent Orchestration</title>") {
 		t.Error("missing title")
 	}
 }

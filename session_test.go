@@ -89,10 +89,14 @@ func TestSessionStatusView_Shape(t *testing.T) {
 	}
 
 	json.Unmarshal(data, &struct{ Raw map[string]interface{} }{})
-	for _, k := range []string{"id", "name", "tmux_alive", "ttyd_alive", "port", "url", "status", "readiness", "restarts", "last_restart", "last_error", "next_restart_at"} {
+	for _, k := range []string{"id", "name", "tmux_alive", "ttyd_alive", "port", "url", "status", "readiness", "restarts", "last_restart", "last_error", "next_restart_at", "tmux_socket", "tmux_session"} {
 		if !strings.Contains(string(data), `"`+k+`"`) {
 			t.Errorf("statusView missing field %q", k)
 		}
+	}
+
+	if sv.TmuxSocket != "finally" || sv.TmuxSession != "finally-s1" {
+		t.Errorf("expected tmux handle finally/finally-s1, got %s/%s", sv.TmuxSocket, sv.TmuxSession)
 	}
 
 	if strings.Contains(string(data), "env") {

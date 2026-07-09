@@ -22,6 +22,9 @@ func newTestServer() (*Supervisor, *FakeCommander, *httptest.Server) {
 	fc.LookPaths["ttyd"] = "/usr/local/bin/ttyd"
 	fc.LookPaths["echo"] = "/bin/echo"
 	sup := NewSupervisor(fc, 7681, 100, 1*time.Second, 1*time.Second, 300*time.Millisecond, "")
+	sup.keyEnterDelay = 0
+	sup.verifyPollDelay = 0
+	sup.verifyBackoff = 0
 	mux := newMux(sup)
 	srv := httptest.NewServer(mux)
 	return sup, fc, srv
@@ -123,6 +126,107 @@ func TestServer_CheckEndpoint(t *testing.T) {
 	json.NewDecoder(resp.Body).Decode(&body)
 	if _, ok := body["checks"]; !ok {
 		t.Error("missing checks in response")
+	}
+}
+
+func postKeys(t *testing.T, url, body string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest("POST", url, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	return resp
+}
+
+func TestServer_KeysReturnsAttempts(t *testing.T) {
+	sup, fc, srv := newTestServer()
+	defer srv.Close()
+	setupSession(fc, sup, t, "s1")
+	fc.SetCapture([]string{"› echo hello world"})
+	resp := postKeys(t, srv.URL+"/sessions/s1/keys", `{"text":"echo hello world","enter":true}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var body map[string]any
+	json.NewDecoder(resp.Body).Decode(&body)
+	if body["attempts"] != float64(1) {
+		t.Errorf("expected attempts 1, got %v", body["attempts"])
+	}
+}
+
+func TestServer_KeysNoVerifyPath(t *testing.T) {
+	sup, fc, srv := newTestServer()
+	defer srv.Close()
+	setupSession(fc, sup, t, "s1")
+	resp := postKeys(t, srv.URL+"/sessions/s1/keys", `{"text":"echo hello world","enter":true,"no_verify":true}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200 for no_verify send, got %d", resp.StatusCode)
+	}
+	if fc.captureIdx != 0 {
+		t.Error("no_verify path must not capture the pane")
+	}
+}
+
+func TestServer_KeysNeverLandsReturns409(t *testing.T) {
+	sup, fc, srv := newTestServer()
+	defer srv.Close()
+	setupSession(fc, sup, t, "s1")
+	// No capture ever shows the text — the prompt is dropped every attempt.
+	resp := postKeys(t, srv.URL+"/sessions/s1/keys", `{"text":"echo hello world","enter":true}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Errorf("expected 409 when prompt never lands, got %d", resp.StatusCode)
+	}
+}
+
+func TestServer_CaptureEndpoint(t *testing.T) {
+	sup, fc, srv := newTestServer()
+	defer srv.Close()
+	setupSession(fc, sup, t, "s1")
+	fc.RunResults["tmux -L finally capture-pane -p -t =finally-s1:0.0"] = RunCallResult{Stdout: "hello pane\n", Exit: 0}
+	resp, err := http.Get(srv.URL + "/sessions/s1/capture")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var body map[string]string
+	json.NewDecoder(resp.Body).Decode(&body)
+	if body["content"] != "hello pane\n" {
+		t.Errorf("unexpected capture content: %q", body["content"])
+	}
+}
+
+func TestServer_CaptureUnknownSession404(t *testing.T) {
+	_, _, srv := newTestServer()
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/sessions/nope/capture")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Errorf("expected 404 for unknown session, got %d", resp.StatusCode)
+	}
+}
+
+func TestServer_CaptureBadLines400(t *testing.T) {
+	sup, fc, srv := newTestServer()
+	defer srv.Close()
+	setupSession(fc, sup, t, "s1")
+	resp, err := http.Get(srv.URL + "/sessions/s1/capture?lines=abc")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Errorf("expected 400 for bad lines param, got %d", resp.StatusCode)
 	}
 }
 

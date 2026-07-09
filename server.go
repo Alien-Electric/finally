@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 )
 
 var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -18,8 +19,9 @@ type createSessionReq struct {
 }
 
 type sendKeysReq struct {
-	Text  string `json:"text"`
-	Enter bool   `json:"enter"`
+	Text     string `json:"text"`
+	Enter    bool   `json:"enter"`
+	NoVerify bool   `json:"no_verify,omitempty"`
 }
 
 func newMux(sup *Supervisor) *http.ServeMux {
@@ -44,7 +46,7 @@ func newMux(sup *Supervisor) *http.ServeMux {
 			writeErr(w, 403, "forbidden")
 			return
 		}
-		writeJSON(w, 200, map[string]any{"sessions": sup.StatusSnapshot(), "boot_id": sup.bootID})
+		writeJSON(w, 200, map[string]any{"sessions": sup.StatusSnapshot(), "boot_id": sup.bootID, "writable": sup.writable})
 	})
 
 	mux.HandleFunc("GET /sessions", func(w http.ResponseWriter, r *http.Request) {
@@ -104,6 +106,34 @@ func newMux(sup *Supervisor) *http.ServeMux {
 		writeJSON(w, 201, statusViewFromSession(session))
 	})
 
+	mux.HandleFunc("GET /sessions/{id}/capture", func(w http.ResponseWriter, r *http.Request) {
+		if !validateHost(r) || !validateToken(r, sup.token) {
+			writeErr(w, 403, "forbidden")
+			return
+		}
+		id := r.PathValue("id")
+		if _, ok := sup.Get(id); !ok {
+			writeErr(w, 404, "session not found")
+			return
+		}
+		lines := 0
+		if v := r.URL.Query().Get("lines"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				writeErr(w, 400, "lines must be a non-negative integer")
+				return
+			}
+			lines = n
+		}
+		history := r.URL.Query().Get("history") == "true"
+		content, err := sup.Capture(id, lines, history)
+		if err != nil {
+			writeErr(w, 500, fmt.Sprintf("capture failed: %v", err))
+			return
+		}
+		writeJSON(w, 200, map[string]string{"content": content})
+	})
+
 	mux.HandleFunc("POST /sessions/{id}/keys", func(w http.ResponseWriter, r *http.Request) {
 		if !validateHost(r) || !validateToken(r, sup.token) || !validateContentType(r) || !validateOrigin(r) {
 			writeErr(w, 403, "forbidden")
@@ -122,20 +152,16 @@ func newMux(sup *Supervisor) *http.ServeMux {
 			return
 		}
 		id := r.PathValue("id")
-		_, ok := sup.Get(id)
-		if !ok {
+		if _, ok := sup.Get(id); !ok {
 			writeErr(w, 404, "session not found")
 			return
 		}
-		if !ok {
-			_ = ok
-		}
-		err := sup.SendKeys(id, req.Text, req.Enter)
+		attempts, err := sup.SendPrompt(id, req.Text, req.Enter, !req.NoVerify)
 		if err != nil {
-			writeErr(w, 409, "session is terminal")
+			writeErr(w, 409, err.Error())
 			return
 		}
-		writeJSON(w, 200, map[string]bool{"sent": true})
+		writeJSON(w, 200, map[string]any{"sent": true, "attempts": attempts})
 	})
 
 	mux.HandleFunc("DELETE /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {

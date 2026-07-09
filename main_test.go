@@ -2,8 +2,43 @@ package main
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 )
+
+func TestHelpText_ExcludesAPIReference(t *testing.T) {
+	help := helpText()
+	if !strings.Contains(help, "PRECONDITIONS") {
+		t.Error("help should keep the CLI section (PRECONDITIONS)")
+	}
+	for _, leak := range []string{"~~~|||~~~", "HTTP API", "curl -X POST", "POST   /sessions"} {
+		if strings.Contains(help, leak) {
+			t.Errorf("help leaked API content: %q", leak)
+		}
+	}
+	if !strings.Contains(usageText, "HTTP API") {
+		t.Error("USAGE.md must still document the HTTP API below the separator")
+	}
+}
+
+func TestResolveWritable_InteractiveIsDefault(t *testing.T) {
+	cases := []struct {
+		name        string
+		interactive bool
+		readOnly    bool
+		want        bool
+	}{
+		{"default: interactive on, read-only off -> writable", true, false, true},
+		{"--read-only overrides interactive", true, true, false},
+		{"--interactive=false -> watch-only", false, false, false},
+		{"both off/on flags -> watch-only", false, true, false},
+	}
+	for _, c := range cases {
+		if got := resolveWritable(c.interactive, c.readOnly); got != c.want {
+			t.Errorf("%s: resolveWritable(%v,%v)=%v want %v", c.name, c.interactive, c.readOnly, got, c.want)
+		}
+	}
+}
 
 func TestRunCheck_WritesJSON(t *testing.T) {
 	fc := &FakeCommander{

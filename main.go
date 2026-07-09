@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,6 +16,24 @@ import (
 
 //go:embed USAGE.md
 var usageText string
+
+// helpText is the CLI-facing portion of USAGE.md: everything above the
+// ~~~|||~~~ separator. The HTTP API reference below it stays documented in the
+// file for development but is never printed by the CLI.
+func helpText() string {
+	cli := strings.TrimRight(strings.Split(usageText, "~~~|||~~~")[0], "\n") + "\n"
+	cwd, err := os.Getwd()
+	if err != nil {
+		cwd = "(current directory)"
+	}
+	return strings.ReplaceAll(cli, "{{CWD}}", cwd)
+}
+
+// resolveWritable decides whether browser tabs accept typing. Interactive is the
+// default; --read-only forces a watch-only mirror and wins over --interactive.
+func resolveWritable(interactive, readOnly bool) bool {
+	return interactive && !readOnly
+}
 
 func resolveMode(check, cleanup bool, args []string) string {
 	if check {
@@ -47,6 +66,12 @@ func main() {
 		case "prompt":
 			runPromptCommand(rest[1:])
 			return
+		case "status":
+			runStatusCommand(rest[1:])
+			return
+		case "capture":
+			runCaptureCommand(rest[1:])
+			return
 		case "stop":
 			runStopCommand(rest[1:])
 			return
@@ -59,7 +84,8 @@ func main() {
 	healthInterval := flag.DurationP("health-interval", "i", 1*time.Second, "Health check interval")
 	readinessTimeout := flag.DurationP("readiness-timeout", "r", 15*time.Second, "Readiness gate timeout")
 	token := flag.StringP("token", "t", "", "Bearer token for API auth")
-	interactive := flag.BoolP("interactive", "I", false, "Make the browser terminals interactive (type in the tab); default read-only mirror")
+	interactive := flag.BoolP("interactive", "I", true, "Browser terminals accept typing (the default). Use --read-only for a watch-only mirror")
+	readOnly := flag.BoolP("read-only", "R", false, "Watch-only mirror: browser tabs cannot type. Overrides --interactive")
 	cleanupStale := flag.BoolP("cleanup-stale", "C", false, "Cleanup stale sessions on startup")
 	jsonOutput := flag.BoolP("json", "j", false, "Output check as JSON")
 	checkCmd := flag.BoolP("check", "k", false, "Run health check and exit")
@@ -69,7 +95,7 @@ func main() {
 	flag.Parse()
 
 	if *help {
-		fmt.Fprint(os.Stdout, usageText)
+		fmt.Fprint(os.Stdout, helpText())
 		return
 	}
 
@@ -77,7 +103,7 @@ func main() {
 
 	switch resolveMode(*checkCmd, *cleanupCmd, flag.Args()) {
 	case "usage":
-		fmt.Fprint(os.Stdout, usageText)
+		fmt.Fprint(os.Stdout, helpText())
 		return
 	case "check":
 		runCheck(cmd, os.Stdout, *jsonOutput)
@@ -89,7 +115,8 @@ func main() {
 	}
 
 	sup := NewSupervisor(cmd, *portBase, *portCount, *healthInterval, *readinessTimeout, 300*time.Millisecond, *token)
-	sup.writable = *interactive
+	sup.writable = resolveWritable(*interactive, *readOnly)
+	sup.deadReapAfter = 3 * time.Second
 	sup.bootID = randSuffix(8)
 
 	if *cleanupStale {

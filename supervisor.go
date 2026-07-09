@@ -43,6 +43,11 @@ type Supervisor struct {
 	readinessTimeout time.Duration
 	readinessPoll    time.Duration
 	keyEnterDelay    time.Duration
+	verifyAttempts   int
+	verifyPolls      int
+	verifyPollDelay  time.Duration
+	verifyBackoff    time.Duration
+	deadReapAfter    time.Duration
 	writable         bool
 	token            string
 	bootID           string
@@ -59,6 +64,10 @@ func NewSupervisor(cmd Commander, portBase, portCount int, healthInterval, readi
 		readinessTimeout: readinessTimeout,
 		readinessPoll:    readinessPoll,
 		keyEnterDelay:    400 * time.Millisecond,
+		verifyAttempts:   3,
+		verifyPolls:      4,
+		verifyPollDelay:  500 * time.Millisecond,
+		verifyBackoff:    1 * time.Second,
 		token:            token,
 	}
 }
@@ -300,6 +309,108 @@ func (sup *Supervisor) SendKeys(id, text string, enter bool) error {
 	return nil
 }
 
+// Capture returns the current terminal output of a session's pane. history includes
+// the scrollback (capture-pane -S -); otherwise only the visible pane is returned.
+// lines > 0 trims the result to the last N lines. An unknown id is an error.
+func (sup *Supervisor) Capture(id string, lines int, history bool) (string, error) {
+	sup.mu.Lock()
+	_, ok := sup.sessions[id]
+	if !ok {
+		sup.mu.Unlock()
+		return "", fmt.Errorf("session not found")
+	}
+	sessionName := tmuxSessionName(id)
+	sup.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxCapturePaneArgs(sessionName, history)...)
+	if err != nil {
+		return "", err
+	}
+	if exit != 0 {
+		return "", fmt.Errorf("tmux capture-pane failed: exit=%d", exit)
+	}
+	return lastNLines(out, lines), nil
+}
+
+// lastNLines returns the last n lines of s. n <= 0 (or n >= the line count) returns
+// s unchanged, so the default (n=0) is the full captured pane. The trailing newline
+// is preserved so trimmed output looks identical to the raw pane.
+func lastNLines(s string, n int) string {
+	if n <= 0 || s == "" {
+		return s
+	}
+	trimmed := strings.TrimRight(s, "\n")
+	lines := strings.Split(trimmed, "\n")
+	if n >= len(lines) {
+		return s
+	}
+	return strings.Join(lines[len(lines)-n:], "\n") + "\n"
+}
+
+// SendPrompt delivers text to a session and verifies it landed in the pane, resending
+// with backoff up to verifyAttempts times. codex (and similar TUIs) can render an input
+// box while still refusing stdin during a startup update-check, so a sent prompt is
+// silently dropped; verifying the echoed text — not the readiness glyph, which is
+// already present — is the only reliable signal. verify=false (or text too short to
+// match, e.g. a menu digit) sends once without verifying. Returns the attempt that landed.
+func (sup *Supervisor) SendPrompt(id, text string, enter, verify bool) (int, error) {
+	sup.mu.Lock()
+	s, ok := sup.sessions[id]
+	if !ok {
+		sup.mu.Unlock()
+		return 0, fmt.Errorf("session not found")
+	}
+	if s.Status.IsTerminal() {
+		sup.mu.Unlock()
+		return 0, fmt.Errorf("session is terminal")
+	}
+	name := s.Name
+	sup.mu.Unlock()
+
+	needle := promptNeedle(text)
+	if !verify || needle == "" {
+		return 1, sup.SendKeys(id, text, enter)
+	}
+
+	sessionName := tmuxSessionName(id)
+	attempts := sup.verifyAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if err := sup.SendKeys(id, text, enter); err != nil {
+			return attempt, err
+		}
+		if sup.promptLanded(sessionName, needle) {
+			return attempt, nil
+		}
+		if attempt < attempts && sup.verifyBackoff > 0 {
+			time.Sleep(sup.verifyBackoff)
+		}
+	}
+	return attempts, fmt.Errorf("prompt to %s not confirmed after %d attempts — the agent may be busy or refusing input; inspect with `finally capture --name %s`", name, attempts, name)
+}
+
+// promptLanded polls the visible pane up to verifyPolls times, returning true as soon
+// as needle appears. A fixed poll count (not a wall-clock deadline) keeps it
+// deterministic under the fake clock in tests.
+func (sup *Supervisor) promptLanded(sessionName, needle string) bool {
+	for i := 0; i < sup.verifyPolls; i++ {
+		if sup.verifyPollDelay > 0 {
+			time.Sleep(sup.verifyPollDelay)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		capture, _, exit, _ := sup.cmd.Run(ctx, "tmux", tmuxCaptureVisibleArgs(sessionName)...)
+		cancel()
+		if exit == 0 && textLanded(capture, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func (sup *Supervisor) Delete(id string) error {
 	sup.mu.Lock()
 	s, ok := sup.sessions[id]
@@ -372,6 +483,41 @@ func (sup *Supervisor) Tick() {
 
 	for _, s := range snap {
 		sup.tickSession(s)
+	}
+	sup.reapTerminal(sup.cmd.Now())
+}
+
+// reapTerminal removes sessions that have been terminal (dead) for longer than the
+// grace window, so their browser tabs disappear on their own instead of lingering
+// forever. The grace lets a crashed session flash a red "dead" tab before it is
+// swept. A terminal session with no stamp yet gets one now, starting its clock.
+// deadReapAfter <= 0 disables reaping (a terminal session persists until Delete).
+func (sup *Supervisor) reapTerminal(now time.Time) {
+	if sup.deadReapAfter <= 0 {
+		return
+	}
+	sup.mu.Lock()
+	var dead []Proc
+	for id, s := range sup.sessions {
+		if !s.Status.IsTerminal() {
+			continue
+		}
+		if s.TerminalAt.IsZero() {
+			s.TerminalAt = now
+			continue
+		}
+		if now.Sub(s.TerminalAt) >= sup.deadReapAfter {
+			if s.ttyd != nil {
+				dead = append(dead, s.ttyd)
+				s.ttyd = nil
+			}
+			delete(sup.sessions, id)
+		}
+	}
+	sup.mu.Unlock()
+
+	for _, p := range dead {
+		p.Terminate(1 * time.Second)
 	}
 }
 

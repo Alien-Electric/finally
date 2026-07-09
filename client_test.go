@@ -5,6 +5,64 @@ import (
 	"testing"
 )
 
+func TestRenderStatus_InteractiveWithSessions(t *testing.T) {
+	st := serverStatus{
+		Writable: true,
+		BootID:   "Z6RdWdYe",
+		Sessions: []statusView{
+			{ID: "s1", Name: "claude-3K", Status: StatusReady, Readiness: ReadinessObserved, URL: "http://127.0.0.1:7681"},
+			{ID: "s2", Name: "codex-fV", Status: StatusStarting, Readiness: ReadinessPending, URL: "http://127.0.0.1:7682"},
+		},
+	}
+	out := renderStatus("http://127.0.0.1:8088", st)
+	for _, want := range []string{"up on http://127.0.0.1:8088", "interactive", "Z6RdWdYe", "2 session", "claude-3K", "[s2]", "http://127.0.0.1:7682"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestRenderStatus_ShowsTmuxTarget(t *testing.T) {
+	st := serverStatus{
+		Writable: true,
+		BootID:   "abc",
+		Sessions: []statusView{
+			{ID: "s2", Name: "codex-Jz", Status: StatusReady, Readiness: ReadinessObserved, URL: "http://127.0.0.1:7682", TmuxSocket: "finally", TmuxSession: "finally-s2"},
+		},
+	}
+	out := renderStatus("http://127.0.0.1:8088", st)
+	if !strings.Contains(out, "tmux:finally:finally-s2") {
+		t.Errorf("status must expose the exact tmux target:\n%s", out)
+	}
+}
+
+func TestTmuxHandle_EmptyWhenNoSession(t *testing.T) {
+	if h := tmuxHandle(statusView{ID: "s1"}); h != "" {
+		t.Errorf("expected empty handle for view without tmux fields, got %q", h)
+	}
+	h := tmuxHandle(statusView{TmuxSocket: "finally", TmuxSession: "finally-s1"})
+	if h != "tmux:finally:finally-s1" {
+		t.Errorf("handle = %q, want tmux:finally:finally-s1", h)
+	}
+}
+
+func TestRenderStatus_ReadOnlyMode(t *testing.T) {
+	out := renderStatus("http://127.0.0.1:8088", serverStatus{Writable: false, BootID: "abc"})
+	if !strings.Contains(out, "read-only") {
+		t.Errorf("expected read-only mode label:\n%s", out)
+	}
+	if strings.Contains(out, "interactive") {
+		t.Errorf("read-only server must not claim interactive:\n%s", out)
+	}
+}
+
+func TestRenderStatus_NoSessions(t *testing.T) {
+	out := renderStatus("http://127.0.0.1:8088", serverStatus{Writable: true, BootID: "abc"})
+	if !strings.Contains(out, "no sessions") {
+		t.Errorf("expected 'no sessions' when empty:\n%s", out)
+	}
+}
+
 func TestRandSuffix_LengthAndAlphabet(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		s := randSuffix(2)

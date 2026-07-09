@@ -21,6 +21,8 @@ func newFakeSupervisor() (*Supervisor, *FakeCommander) {
 	fc.LookPaths["ttyd"] = "/usr/local/bin/ttyd"
 	sup := NewSupervisor(fc, 7681, 100, 1*time.Second, 0, 0, "")
 	sup.keyEnterDelay = 0
+	sup.verifyPollDelay = 0
+	sup.verifyBackoff = 0
 	return sup, fc
 }
 
@@ -77,8 +79,8 @@ func TestCreate_SendsCmdLiteralAndEnter(t *testing.T) {
 	sup, fc := newFakeSupervisor()
 	fc.RunResults = map[string]RunCallResult{
 		"tmux -L finally new-session -d -s finally-s1 -x 200 -y 50 -e FOO=bar -e BAZ=qux": {Exit: 0},
-		"tmux -L finally send-keys -t =finally-s1:0.0 -l -- echo hello":                  {Exit: 0},
-		"tmux -L finally send-keys -t =finally-s1:0.0 Enter":                             {Exit: 0},
+		"tmux -L finally send-keys -t =finally-s1:0.0 -l -- echo hello":                   {Exit: 0},
+		"tmux -L finally send-keys -t =finally-s1:0.0 Enter":                              {Exit: 0},
 	}
 	sup.Create("test", "echo hello", "", nil, "")
 	var sendKeysCalls int
@@ -119,6 +121,179 @@ func TestCreate_TtydServingRequired(t *testing.T) {
 	_, err := sup.Create("test", "echo hello", "", nil, "")
 	if err == nil {
 		t.Fatal("expected error when ttyd not serving")
+	}
+}
+
+func TestCapture_ReturnsVisiblePane(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	setupSession(fc, sup, t, "s1")
+	fc.RunResults["tmux -L finally capture-pane -p -t =finally-s1:0.0"] = RunCallResult{Stdout: "line1\nline2\n", Exit: 0}
+	out, err := sup.Capture("s1", 0, false)
+	if err != nil {
+		t.Fatalf("capture failed: %v", err)
+	}
+	if out != "line1\nline2\n" {
+		t.Errorf("unexpected pane content: %q", out)
+	}
+}
+
+func TestCapture_HistoryIncludesScrollback(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	setupSession(fc, sup, t, "s1")
+	fc.RunResults["tmux -L finally capture-pane -p -S - -t =finally-s1:0.0"] = RunCallResult{Stdout: "old\nnew\n", Exit: 0}
+	out, err := sup.Capture("s1", 0, true)
+	if err != nil {
+		t.Fatalf("capture failed: %v", err)
+	}
+	if out != "old\nnew\n" {
+		t.Errorf("expected scrollback content, got %q", out)
+	}
+}
+
+func TestCapture_LastNLinesTrims(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	setupSession(fc, sup, t, "s1")
+	fc.RunResults["tmux -L finally capture-pane -p -t =finally-s1:0.0"] = RunCallResult{Stdout: "a\nb\nc\nd\n", Exit: 0}
+	out, err := sup.Capture("s1", 2, false)
+	if err != nil {
+		t.Fatalf("capture failed: %v", err)
+	}
+	if out != "c\nd\n" {
+		t.Errorf("expected last 2 lines, got %q", out)
+	}
+}
+
+func TestCapture_UnknownSessionErrors(t *testing.T) {
+	sup, _ := newFakeSupervisor()
+	if _, err := sup.Capture("nope", 0, false); err == nil {
+		t.Fatal("expected error for unknown session")
+	}
+}
+
+func TestCapture_TmuxFailureErrors(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	setupSession(fc, sup, t, "s1")
+	fc.RunResults["tmux -L finally capture-pane -p -t =finally-s1:0.0"] = RunCallResult{Exit: 1}
+	if _, err := sup.Capture("s1", 0, false); err == nil {
+		t.Fatal("expected error when tmux capture-pane exits non-zero")
+	}
+}
+
+func countLiteralSendKeys(fc *FakeCommander) int {
+	n := 0
+	for _, c := range fc.RunCalls {
+		if c.Name == "tmux" && hasArg(c.Args, "send-keys") && hasArg(c.Args, "-l") {
+			n++
+		}
+	}
+	return n
+}
+
+func TestSendPrompt_LandsFirstTime(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	setupSession(fc, sup, t, "s1")
+	fc.SetCapture([]string{"› echo hello world"})
+	attempt, err := sup.SendPrompt("s1", "echo hello world", true, true)
+	if err != nil {
+		t.Fatalf("send failed: %v", err)
+	}
+	if attempt != 1 {
+		t.Errorf("expected landing on attempt 1, got %d", attempt)
+	}
+	if n := countLiteralSendKeys(fc); n != 1 {
+		t.Errorf("expected 1 send, got %d", n)
+	}
+}
+
+func TestSendPrompt_DroppedThenLands(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	sup.verifyPolls = 2
+	setupSession(fc, sup, t, "s1")
+	// First attempt: two empty polls (input dropped). Second attempt: lands.
+	fc.SetCapture([]string{"", "", "user: echo hello world"})
+	attempt, err := sup.SendPrompt("s1", "echo hello world", true, true)
+	if err != nil {
+		t.Fatalf("send failed: %v", err)
+	}
+	if attempt != 2 {
+		t.Errorf("expected landing on attempt 2, got %d", attempt)
+	}
+	if n := countLiteralSendKeys(fc); n != 2 {
+		t.Errorf("expected 2 sends (resend after drop), got %d", n)
+	}
+}
+
+func TestSendPrompt_NeverLandsErrors(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	sup.verifyPolls = 2
+	setupSession(fc, sup, t, "s1")
+	// No capture ever shows the text — every send is dropped.
+	attempt, err := sup.SendPrompt("s1", "echo hello world", true, true)
+	if err == nil {
+		t.Fatal("expected error when prompt never lands")
+	}
+	if attempt != sup.verifyAttempts {
+		t.Errorf("expected %d attempts exhausted, got %d", sup.verifyAttempts, attempt)
+	}
+	if n := countLiteralSendKeys(fc); n != sup.verifyAttempts {
+		t.Errorf("expected %d sends, got %d", sup.verifyAttempts, n)
+	}
+	if !strings.Contains(err.Error(), "finally capture") {
+		t.Errorf("error must point at finally capture: %v", err)
+	}
+}
+
+func TestSendPrompt_NoVerifySendsOnce(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	setupSession(fc, sup, t, "s1")
+	attempt, err := sup.SendPrompt("s1", "echo hello world", true, false)
+	if err != nil {
+		t.Fatalf("send failed: %v", err)
+	}
+	if attempt != 1 || countLiteralSendKeys(fc) != 1 {
+		t.Errorf("no-verify must send exactly once, attempt=%d sends=%d", attempt, countLiteralSendKeys(fc))
+	}
+}
+
+func TestSendPrompt_ShortContentSkipsVerify(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	setupSession(fc, sup, t, "s1")
+	// "2" (codex Hooks menu answer) doesn't echo as text — verify must auto-skip.
+	attempt, err := sup.SendPrompt("s1", "2", true, true)
+	if err != nil {
+		t.Fatalf("send failed: %v", err)
+	}
+	if attempt != 1 || countLiteralSendKeys(fc) != 1 {
+		t.Errorf("short content must send once without verify, attempt=%d sends=%d", attempt, countLiteralSendKeys(fc))
+	}
+}
+
+func TestSendPrompt_TerminalSessionErrors(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	setupSession(fc, sup, t, "s1")
+	sup.sessions["s1"].Status = StatusDead
+	if _, err := sup.SendPrompt("s1", "echo hello world", true, true); err == nil {
+		t.Fatal("expected error for terminal session")
+	}
+}
+
+func TestLastNLines(t *testing.T) {
+	cases := []struct {
+		in   string
+		n    int
+		want string
+	}{
+		{"a\nb\nc\n", 0, "a\nb\nc\n"},
+		{"a\nb\nc\n", 2, "b\nc\n"},
+		{"a\nb\nc\n", 5, "a\nb\nc\n"},
+		{"a\nb\nc\n", -1, "a\nb\nc\n"},
+		{"", 3, ""},
+		{"only\n", 1, "only\n"},
+	}
+	for _, c := range cases {
+		if got := lastNLines(c.in, c.n); got != c.want {
+			t.Errorf("lastNLines(%q,%d)=%q want %q", c.in, c.n, got, c.want)
+		}
 	}
 }
 
@@ -454,6 +629,90 @@ func TestTick_RespawnRacingDeleteKillsNewProcAndDoesNotReuseFreedPort(t *testing
 	_, ok := sup.Get("s1")
 	if ok {
 		t.Error("session should be deleted after delete")
+	}
+}
+
+func TestReapTerminal_RemovesDeadPastGrace(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	sup.deadReapAfter = 10 * time.Second
+	fp := NewFakeProc()
+	fp.SetAlive(false)
+	died := fc.Now().Add(-30 * time.Second)
+	sup.mu.Lock()
+	sup.sessions["s1"] = &Session{ID: "s1", Name: "test", Port: 7681, Status: StatusDead, TerminalAt: died, ttyd: fp, CreatedAt: died}
+	sup.mu.Unlock()
+	sup.reapTerminal(fc.Now())
+	if _, ok := sup.Get("s1"); ok {
+		t.Error("dead session past grace should be reaped from the map")
+	}
+	if len(sup.List()) != 0 {
+		t.Error("reaped session must not appear in status/list (no lingering tab)")
+	}
+}
+
+func TestReapTerminal_KeepsDeadWithinGrace(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	sup.deadReapAfter = 10 * time.Second
+	sup.mu.Lock()
+	sup.sessions["s1"] = &Session{ID: "s1", Name: "test", Port: 7681, Status: StatusDead, TerminalAt: fc.Now(), CreatedAt: fc.Now()}
+	sup.mu.Unlock()
+	sup.reapTerminal(fc.Now())
+	if _, ok := sup.Get("s1"); !ok {
+		t.Error("dead session within grace should remain (brief red 'dead' tab)")
+	}
+}
+
+func TestReapTerminal_DisabledKeepsForever(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	sup.deadReapAfter = 0
+	old := fc.Now().Add(-1 * time.Hour)
+	sup.mu.Lock()
+	sup.sessions["s1"] = &Session{ID: "s1", Name: "test", Port: 7681, Status: StatusDead, TerminalAt: old, CreatedAt: old}
+	sup.mu.Unlock()
+	sup.reapTerminal(fc.Now())
+	if _, ok := sup.Get("s1"); !ok {
+		t.Error("reaping disabled (grace<=0): dead session must persist (back-compat)")
+	}
+}
+
+func TestReapTerminal_StampsUnstampedTerminal(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	sup.deadReapAfter = 10 * time.Second
+	sup.mu.Lock()
+	sup.sessions["s1"] = &Session{ID: "s1", Name: "test", Port: 7681, Status: StatusDead, CreatedAt: fc.Now()}
+	sup.mu.Unlock()
+	sup.reapTerminal(fc.Now())
+	s, ok := sup.Get("s1")
+	if !ok {
+		t.Fatal("first reap scan should stamp an unstamped terminal session, not remove it")
+	}
+	if s.TerminalAt.IsZero() {
+		t.Error("terminal session with zero TerminalAt should get stamped on first reap scan")
+	}
+}
+
+func TestTick_ReapsDeadSessionAfterGrace(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	sup.deadReapAfter = 5 * time.Second
+	fp := NewFakeProc()
+	fp.SetAlive(true)
+	sess := &Session{
+		ID: "s1", Name: "test", Port: 7681, Status: StatusReady,
+		Readiness: ReadinessObserved, ttyd: fp, CreatedAt: fc.Now(),
+	}
+	fc.RunResults["tmux -L finally has-session -t =finally-s1"] = RunCallResult{Exit: 1}
+	sup.mu.Lock()
+	sup.sessions["s1"] = sess
+	sup.mu.Unlock()
+
+	sup.Tick()
+	if _, ok := sup.Get("s1"); !ok {
+		t.Fatal("session should linger briefly after death (within grace)")
+	}
+	fc.Advance(10 * time.Second)
+	sup.Tick()
+	if _, ok := sup.Get("s1"); ok {
+		t.Error("dead session should be reaped on a later tick once grace elapses")
 	}
 }
 

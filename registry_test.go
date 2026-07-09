@@ -20,8 +20,8 @@ func TestCheckEntry_InstalledButUnhealthy(t *testing.T) {
 
 func TestCheckAll_OrderAndCount(t *testing.T) {
 	_ = agents
-	if len(agents) != 4 {
-		t.Errorf("expected 4 agents, got %d", len(agents))
+	if len(agents) != 5 {
+		t.Errorf("expected 5 agents, got %d", len(agents))
 	}
 }
 

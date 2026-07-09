@@ -25,6 +25,7 @@ var agents = []struct {
 	{"claude", "claude", "ANTHROPIC_API_KEY"},
 	{"codex", "codex", "OPENAI_API_KEY"},
 	{"agy", "agy", "AGY_API_KEY"},
+	{"grok", "grok", "XAI_API_KEY"},
 	{"opencode", "opencode", ""},
 }
 
