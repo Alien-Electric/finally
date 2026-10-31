@@ -111,6 +111,7 @@ func ttydSpawnArgs(port int, sessionName string, writable bool) []string {
 		"-p", strconv.Itoa(port),
 		"-t", "fontSize=13",
 		"-t", `theme={"background":"#000000"}`,
+		"-t", "macOptionClickForcesSelection=true",
 	}
 	if writable {
 		args = append(args, "-W")
@@ -120,4 +121,23 @@ func ttydSpawnArgs(port int, sessionName string, writable bool) []string {
 		args = append(args, "-r")
 	}
 	return append(args, "-t", "="+sessionName)
+}
+
+// tmuxHistoryLimit is the scrollback kept per pane. tmux reads it when a pane is
+// created, so it must be set before new-session to apply.
+const tmuxHistoryLimit = "10000"
+
+// tmuxServerOptionsArgs starts the finally tmux server if needed and sets the
+// server-wide options in one call: scrollback depth, and mouse mode so the wheel
+// scrolls (copy-mode for plain panes, passed through to apps that want the mouse).
+func tmuxServerOptionsArgs() []string {
+	return []string{"-L", tmuxSocket, "start-server", ";",
+		"set-option", "-g", "history-limit", tmuxHistoryLimit, ";",
+		"set-option", "-g", "mouse", "on"}
+}
+
+// tmuxCancelModesArgs leaves copy-mode (or any pane mode) if a viewer scrolled
+// back; otherwise send-keys would be read as copy-mode commands, not typed text.
+func tmuxCancelModesArgs(sessionName string) []string {
+	return []string{"-L", tmuxSocket, "copy-mode", "-q", "-t", tmuxPaneTarget(sessionName)}
 }

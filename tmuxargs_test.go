@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestTmuxArgs_NamespaceExactTargets(t *testing.T) {
 	args := tmuxNewSessionArgs("finally-s1", "", nil)
@@ -197,4 +200,29 @@ func hasArgSequence(args []string, first, second string) bool {
 		}
 	}
 	return false
+}
+
+func TestTmuxServerOptionsArgs_MouseAndHistoryInOneCall(t *testing.T) {
+	got := strings.Join(tmuxServerOptionsArgs(), " ")
+	want := "-L finally start-server ; set-option -g history-limit 10000 ; set-option -g mouse on"
+	if got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+}
+
+func TestTmuxCancelModesArgs_QuitsCopyModeOnExactPane(t *testing.T) {
+	got := strings.Join(tmuxCancelModesArgs("finally-s1"), " ")
+	want := "-L finally copy-mode -q -t =finally-s1:0.0"
+	if got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+}
+
+func TestTtydArgs_MacOptionDragForcesNativeSelection(t *testing.T) {
+	for _, writable := range []bool{false, true} {
+		args := ttydSpawnArgs(7681, "finally-s1", writable)
+		if !hasArgSequence(args, "-t", "macOptionClickForcesSelection=true") {
+			t.Errorf("writable=%v: expected macOptionClickForcesSelection option: %v", writable, args)
+		}
+	}
 }

@@ -124,6 +124,17 @@ SESSIONS OUTLIVE THE SERVER
   A reboot or logout kills the tmux server itself; after that there is nothing to
   adopt and `finally status` honestly shows 0 sessions.
 
+SCROLLING AND COPYING IN A TAB
+  Claude seats start with CLAUDE_CODE_NO_FLICKER=1 (Claude's fullscreen renderer):
+  the mouse wheel scrolls the conversation, the input box stays fixed, and a plain
+  drag copies to the clipboard. Pass CLAUDE_CODE_NO_FLICKER=0 in the session env to
+  keep the classic renderer. Its conversation then stays in tmux scrollback, so
+  `capture --history` sees it; in fullscreen, only the visible screen exists.
+  The finally tmux server runs with mouse on and history-limit 10000, so in other
+  seats the wheel scrolls tmux history. Option+drag always gives a native browser
+  selection (Cmd+C). A prompt first leaves tmux copy-mode, so a tab left scrolled
+  back never swallows the text.
+
 CONCEPT
   The server is the orchestrator. `finally run` makes a tmux session, types your
   `cmd` into it + Enter, and starts a ttyd that mirrors that terminal to a

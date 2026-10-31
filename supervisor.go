@@ -108,7 +108,8 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 	sup.sessions[id] = session
 	sup.mu.Unlock()
 
-	tmuxArgs := tmuxNewSessionArgs(sessionName, cwd, env)
+	sup.applyServerOptions()
+	tmuxArgs := tmuxNewSessionArgs(sessionName, cwd, withSeatFixedEnv(cmdStr, env))
 	tmuxCtx, tmuxCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer tmuxCancel()
 	_, _, exit, err := sup.cmd.Run(tmuxCtx, "tmux", tmuxArgs...)
@@ -260,6 +261,7 @@ func (sup *Supervisor) Adopt() (int, error) {
 	if err != nil || exit != 0 {
 		return 0, nil
 	}
+	sup.applyServerOptions()
 	adopted := 0
 	for _, line := range strings.Split(out, "\n") {
 		id, ok := sessionIDFromName(strings.TrimSpace(line))
@@ -440,6 +442,16 @@ func (sup *Supervisor) readinessPollLoop(id, sessionName string, markers []strin
 	}
 }
 
+// applyServerOptions sets finally's server-wide tmux options (mouse, scrollback).
+// A failure is logged, not fatal: sessions still work, only wheel scrolling suffers.
+func (sup *Supervisor) applyServerOptions() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, stderr, exit, err := sup.cmd.Run(ctx, "tmux", tmuxServerOptionsArgs()...); err != nil || exit != 0 {
+		log.Printf("tmux server options: exit=%d err=%v %s", exit, err, strings.TrimSpace(stderr))
+	}
+}
+
 func (sup *Supervisor) killTmuxSession(sessionName string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -484,6 +496,9 @@ func (sup *Supervisor) SendKeys(id, text string, enter bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
+	if _, stderr, exit, err := sup.cmd.Run(ctx, "tmux", tmuxCancelModesArgs(sessionName)...); err != nil || exit != 0 {
+		log.Printf("cancel copy-mode on %s: exit=%d err=%v %s", sessionName, exit, err, strings.TrimSpace(stderr))
+	}
 	_, _, _, err := sup.cmd.Run(ctx, "tmux", tmuxSendKeysLiteralArgs(sessionName, text)...)
 	if err != nil {
 		return err

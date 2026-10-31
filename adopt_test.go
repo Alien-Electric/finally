@@ -236,3 +236,26 @@ func TestKillAll_StillKillsTmux(t *testing.T) {
 		t.Error("explicit KillAll must still kill the tmux session")
 	}
 }
+
+func TestAdopt_AppliesServerOptionsToRunningServer(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	fc.RunResults["tmux -L finally list-sessions -F #{session_name}"] = RunCallResult{Stdout: "finally-s1\n"}
+	stampedSession(fc, "s1", "claude-3K", "claude", "/repo/a", "7681")
+	if _, err := sup.Adopt(); err != nil {
+		t.Fatalf("adopt failed: %v", err)
+	}
+	if len(runCallsWith(fc, "tmux", "set-option -g mouse on")) != 1 {
+		t.Errorf("adopt must turn mouse on for the running server once: %v", fc.RunCalls)
+	}
+}
+
+func TestAdopt_NoTmuxServer_DoesNotStartOne(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	fc.RunResults["tmux -L finally list-sessions -F #{session_name}"] = RunCallResult{Exit: 1, Stderr: "no server running"}
+	if _, err := sup.Adopt(); err != nil {
+		t.Fatalf("adopt returned error: %v", err)
+	}
+	if len(runCallsWith(fc, "tmux", "start-server")) != 0 {
+		t.Errorf("adopt must not start a tmux server when none runs: %v", fc.RunCalls)
+	}
+}

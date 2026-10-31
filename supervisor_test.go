@@ -743,3 +743,66 @@ func TestStatusSnapshot_ContainsViews(t *testing.T) {
 		t.Errorf("expected status ready, got %s", views[0].Status)
 	}
 }
+
+func runCallIndex(fc *FakeCommander, parts ...string) int {
+	for i, c := range fc.RunCalls {
+		joined := c.Name + " " + strings.Join(c.Args, " ")
+		match := true
+		for _, p := range parts {
+			if !strings.Contains(joined, p) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestCreate_SetsServerOptionsBeforeNewSession(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	if _, err := sup.Create("test", "echo hello", "", nil, ""); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	opts := runCallIndex(fc, "tmux -L finally start-server", "history-limit 10000", "mouse on")
+	newSession := runCallIndex(fc, "tmux -L finally new-session")
+	if opts < 0 || newSession < 0 || opts > newSession {
+		t.Errorf("server options (idx %d) must run before new-session (idx %d)", opts, newSession)
+	}
+}
+
+func TestCreate_ClaudeSeatLaunchesFullscreen(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	if _, err := sup.Create("c", "claude --effort high", "", nil, ""); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if runCallIndex(fc, "new-session", "-e CLAUDE_CODE_NO_FLICKER=1") < 0 {
+		t.Errorf("claude new-session must carry CLAUDE_CODE_NO_FLICKER=1: %v", fc.RunCalls)
+	}
+}
+
+func TestCreate_OtherSeatNotFullscreen(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	if _, err := sup.Create("g", "grok", "", nil, ""); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if runCallIndex(fc, "CLAUDE_CODE_NO_FLICKER") >= 0 {
+		t.Errorf("non-claude seat must not get CLAUDE_CODE_NO_FLICKER: %v", fc.RunCalls)
+	}
+}
+
+func TestSendKeys_CancelsCopyModeBeforeTyping(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	setupSession(fc, sup, t, "s1")
+	fc.RunCalls = nil
+	if err := sup.SendKeys("s1", "test", true); err != nil {
+		t.Fatalf("sendkeys failed: %v", err)
+	}
+	cancel := runCallIndex(fc, "tmux -L finally copy-mode -q -t =finally-s1:0.0")
+	typed := runCallIndex(fc, "send-keys -t =finally-s1:0.0 -l -- test")
+	if cancel < 0 || typed < 0 || cancel > typed {
+		t.Errorf("copy-mode -q (idx %d) must run before the literal send-keys (idx %d)", cancel, typed)
+	}
+}

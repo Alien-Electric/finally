@@ -51,3 +51,5 @@ make test-integration  # real tmux + ttyd (fails loud if either missing)
 - **Restart policy:** ttyd auto-restart with linear backoff; tmux death = report-only
 - **Persistence:** tmux is the registry. Sessions are stamped as `@finally_*` user options on their tmux session; a new server adopts whatever runs on the `finally` socket. Server exit (SIGTERM/SIGINT/SIGHUP) detaches mirrors and leaves agents running; `--kill-on-exit`, `finally stop`, `finally cleanup` are the only kill paths
 - **Seam:** `Commander` interface makes the supervisor pure-testable against a fake
+- **Scrolling:** Claude seats get `CLAUDE_CODE_NO_FLICKER=1` (fullscreen renderer, wheel scrolls the conversation); the tmux server runs `mouse on` + `history-limit 10000`; ttyd sets `macOptionClickForcesSelection`; `SendKeys` runs `copy-mode -q` first. Evidence: `experiments/wheel-scroll/README.md`
+- **Integration tests kill the live server:** `make test-integration` runs `tmux -L finally kill-server`. Never run it while real sessions are on the `finally` socket
