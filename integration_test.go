@@ -370,3 +370,51 @@ func TestIntegration_CleanupRemovesFinallyNamespaceOnly(t *testing.T) {
 func TestIntegration_CommanderContractTests(t *testing.T) {
 	CommanderContractTests(t, func() Commander { return &RealCommander{} })
 }
+
+func TestIntegration_AdoptAfterServerRestart(t *testing.T) {
+	rc := &RealCommander{}
+	port := integrationFreePort(t, rc)
+	first := NewSupervisor(rc, port, 1, 1*time.Second, 0, 0, "")
+	s, err := first.Create("sh", "echo adopt-me", "", nil, "")
+	if err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	first.Detach()
+
+	second := NewSupervisor(rc, port, 1, 1*time.Second, 0, 0, "")
+	defer second.KillAll()
+	n, err := second.Adopt()
+	if err != nil || n != 1 {
+		t.Fatalf("expected to adopt 1 session, got n=%d err=%v", n, err)
+	}
+	adopted, ok := second.Get(s.ID)
+	if !ok || adopted.Name != "sh" || adopted.Cmd != "echo adopt-me" || adopted.Port != port {
+		t.Fatalf("adopted session mismatch: %+v", adopted)
+	}
+	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxHasSessionArgs(tmuxSessionName(s.ID))...)
+	if exit != 0 {
+		t.Fatal("tmux session must survive the server handover")
+	}
+	if !rc.DialPort(context.Background(), port, 500*time.Millisecond) {
+		t.Fatal("adopted session must have a serving ttyd mirror")
+	}
+}
+
+func TestIntegration_DetachLeavesTmuxAlive(t *testing.T) {
+	rc := &RealCommander{}
+	port := integrationFreePort(t, rc)
+	sup := NewSupervisor(rc, port, 1, 1*time.Second, 0, 0, "")
+	s, err := sup.Create("sh", "echo detach", "", nil, "")
+	if err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	sup.Detach()
+	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxHasSessionArgs(tmuxSessionName(s.ID))...)
+	if exit != 0 {
+		t.Fatal("detach must leave the tmux session running")
+	}
+	if rc.DialPort(context.Background(), port, 300*time.Millisecond) {
+		t.Fatal("detach must stop the ttyd mirror")
+	}
+	sup.KillAll()
+}

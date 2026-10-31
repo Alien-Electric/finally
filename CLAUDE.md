@@ -49,4 +49,5 @@ make test-integration  # real tmux + ttyd (fails loud if either missing)
 - **Substrate:** shells out to `tmux -L finally` + `ttyd`; no hand-written terminal server
 - **Port range:** `7681–7780` (configurable)
 - **Restart policy:** ttyd auto-restart with linear backoff; tmux death = report-only
+- **Persistence:** tmux is the registry. Sessions are stamped as `@finally_*` user options on their tmux session; a new server adopts whatever runs on the `finally` socket. Server exit (SIGTERM/SIGINT/SIGHUP) detaches mirrors and leaves agents running; `--kill-on-exit`, `finally stop`, `finally cleanup` are the only kill paths
 - **Seam:** `Commander` interface makes the supervisor pure-testable against a fake

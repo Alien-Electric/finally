@@ -110,7 +110,19 @@ SERVER FLAGS (finally server …)
   --health-interval, -i <dur>  Supervision/health tick interval (default 1s)
   --readiness-timeout, -r <dur>Readiness gate timeout before a tab is marked "slow" (default 15s)
   --token, -t <str>            Optional bearer token required on every request
-  --cleanup-stale, -C          Kill stale finally sessions on startup instead of warning
+  --cleanup-stale, -C          Kill sessions left on the tmux socket at startup instead of adopting them
+  --kill-on-exit, -x           Kill tmux sessions (agents) when the server exits. Default: they
+                               survive and the next `finally server` adopts them
+
+SESSIONS OUTLIVE THE SERVER
+  tmux is the registry. Every session is stamped on its tmux session (@finally_name,
+  @finally_cmd, @finally_cwd, @finally_port, @finally_created). Stop, crash, or
+  upgrade `finally server`, start it again: it lists the finally tmux socket, reads
+  the stamps, rebuilds its session table, and respawns the browser mirrors. The
+  agents never pause. Closing the terminal that started the server (SIGHUP) behaves
+  the same way. Only `finally stop`, `finally cleanup`, or --kill-on-exit kill agents.
+  A reboot or logout kills the tmux server itself; after that there is nothing to
+  adopt and `finally status` honestly shows 0 sessions.
 
 CONCEPT
   The server is the orchestrator. `finally run` makes a tmux session, types your
@@ -144,6 +156,8 @@ GOTCHAS (per-CLI, proven)
     "(attempt 2)"); no action needed.
   - `finally cleanup` kills the tmux sessions + ttyd mirrors, NOT the HTTP server you
     backgrounded. Stop the server separately: pkill -f 'finally server' (or kill %1).
+    The reverse is also true: stopping the server does NOT kill the agents (they are
+    adopted by the next server). Want everything gone: `finally cleanup` first.
   - Interactive is the default — click into a tab and type (e.g. answer an agent's
     permission menu). Pass --read-only for a watch-only mirror (tabs cannot type).
 

@@ -120,6 +120,8 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 		return nil, fmt.Errorf("tmux new-session failed: exit=%d err=%v", exit, err)
 	}
 
+	sup.stampSession(sessionName, name, cmdStr, cwd, port, session.CreatedAt)
+
 	sendKeysCtx, sendKeysCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer sendKeysCancel()
 	_, _, exit, err = sup.cmd.Run(sendKeysCtx, "tmux", tmuxSendKeysLiteralArgs(sessionName, cmdStr)...)
@@ -142,43 +144,14 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 		return nil, fmt.Errorf("tmux send-enter failed: exit=%d err=%v", exit, err)
 	}
 
-	ttydArgs := ttydSpawnArgs(port, sessionName, sup.writable)
-	ttydProc, err := sup.cmd.Spawn("ttyd", ttydArgs...)
+	ttydProc, err := sup.spawnMirror(port, sessionName)
 	if err != nil {
 		sup.mu.Lock()
 		delete(sup.sessions, id)
 		delete(used, port)
 		sup.mu.Unlock()
 		sup.killTmuxSession(sessionName)
-		return nil, fmt.Errorf("ttyd spawn failed: %w", err)
-	}
-
-	ttydCtx, ttydCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer ttydCancel()
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-	alive := false
-waitTtyd:
-	for i := 0; i < 30; i++ {
-		if ttydProc.Alive() && sup.cmd.DialPort(ttydCtx, port, 500*time.Millisecond) {
-			alive = true
-			break
-		}
-		select {
-		case <-ttydCtx.Done():
-			break waitTtyd
-		case <-tick.C:
-		}
-	}
-	ttydCancel()
-	if !alive {
-		ttydProc.Terminate(1 * time.Second)
-		sup.mu.Lock()
-		delete(sup.sessions, id)
-		delete(used, port)
-		sup.mu.Unlock()
-		sup.killTmuxSession(sessionName)
-		return nil, fmt.Errorf("ttyd not serving on port %d", port)
+		return nil, err
 	}
 
 	sup.mu.Lock()
@@ -204,6 +177,226 @@ waitTtyd:
 	go sup.readinessPollLoop(id, sessionName, markers)
 
 	return session, nil
+}
+
+// spawnMirror starts the ttyd mirror for a session and waits until it serves on
+// its port. A mirror that never serves is terminated and reported as an error.
+func (sup *Supervisor) spawnMirror(port int, sessionName string) (Proc, error) {
+	proc, err := sup.cmd.Spawn("ttyd", ttydSpawnArgs(port, sessionName, sup.writable)...)
+	if err != nil {
+		return nil, fmt.Errorf("ttyd spawn failed: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for i := 0; i < 30; i++ {
+		if proc.Alive() && sup.cmd.DialPort(ctx, port, 500*time.Millisecond) {
+			return proc, nil
+		}
+		select {
+		case <-ctx.Done():
+			i = 30
+		case <-tick.C:
+		}
+	}
+	proc.Terminate(1 * time.Second)
+	return nil, fmt.Errorf("ttyd not serving on port %d", port)
+}
+
+// stampSession records a session's identity on the tmux session as user options,
+// so a later server can adopt it. Best effort: a failed stamp is logged, the
+// session still runs, it would merely be adopted unlabeled.
+func (sup *Supervisor) stampSession(sessionName, name, cmdStr, cwd string, port int, created time.Time) {
+	stamps := [][2]string{
+		{optName, name},
+		{optCmd, cmdStr},
+		{optCwd, cwd},
+		{optPort, strconv.Itoa(port)},
+		{optCreated, created.Format(time.RFC3339)},
+	}
+	for _, kv := range stamps {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxSetOptionArgs(sessionName, kv[0], kv[1])...)
+		cancel()
+		if err != nil || exit != 0 {
+			log.Printf("stamp %s on %s failed: exit=%d err=%v", kv[0], sessionName, exit, err)
+		}
+	}
+}
+
+func (sup *Supervisor) readOption(sessionName, key string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxShowOptionArgs(sessionName, key)...)
+	if err != nil || exit != 0 {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// sessionIDFromName maps a tmux session name back to a finally id ("finally-s3"
+// -> "s3"). Anything else on the socket is not ours and is left alone.
+func sessionIDFromName(sessionName string) (string, bool) {
+	id := strings.TrimPrefix(sessionName, "finally-")
+	if id == sessionName || !strings.HasPrefix(id, "s") {
+		return "", false
+	}
+	if _, err := strconv.Atoi(id[1:]); err != nil {
+		return "", false
+	}
+	return id, true
+}
+
+// Adopt rebuilds the registry from the sessions already running on the finally
+// tmux socket, reading the identity stamped at create time. No tmux server means
+// no sessions: the registry stays empty, which is the truth after a reboot. A
+// session without stamps (older binary, made by hand) is adopted under its tmux
+// name with an unknown command. Adopt never kills a session.
+func (sup *Supervisor) Adopt() (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxListSessionsArgs()...)
+	if err != nil || exit != 0 {
+		return 0, nil
+	}
+	adopted := 0
+	for _, line := range strings.Split(out, "\n") {
+		id, ok := sessionIDFromName(strings.TrimSpace(line))
+		if !ok {
+			continue
+		}
+		if sup.adoptSession(id) {
+			adopted++
+		}
+	}
+	return adopted, nil
+}
+
+func (sup *Supervisor) adoptSession(id string) bool {
+	sessionName := tmuxSessionName(id)
+	name := sup.readOption(sessionName, optName)
+	if name == "" {
+		name = sessionName
+	}
+	cmdStr := sup.readOption(sessionName, optCmd)
+	if cmdStr == "" {
+		cmdStr = "?"
+	}
+	cwd := sup.readOption(sessionName, optCwd)
+	created, err := time.Parse(time.RFC3339, sup.readOption(sessionName, optCreated))
+	if err != nil {
+		created = sup.cmd.Now()
+	}
+	stampedPort, _ := strconv.Atoi(sup.readOption(sessionName, optPort))
+
+	sup.sweepStaleMirror(stampedPort)
+
+	sup.mu.Lock()
+	used := sup.portSet()
+	port := stampedPort
+	if port < sup.portBase || port > sup.portBase+sup.portCount-1 || used[port] || !sup.mirrorPortFree(port) {
+		port, err = sup.freeMirrorPort(used)
+		if err != nil {
+			sup.mu.Unlock()
+			log.Printf("adopt %s: %v", sessionName, err)
+			return false
+		}
+	}
+	if n := sessionIDNum(id); n < 1<<30 && int64(n) > atomic.LoadInt64(&sup.nextID) {
+		atomic.StoreInt64(&sup.nextID, int64(n))
+	}
+	session := &Session{
+		ID:        id,
+		Name:      name,
+		Cmd:       cmdStr,
+		Cwd:       cwd,
+		Port:      port,
+		Status:    StatusStarting,
+		Readiness: ReadinessPending,
+		CreatedAt: created,
+	}
+	sup.sessions[id] = session
+	sup.mu.Unlock()
+
+	proc, err := sup.spawnMirror(port, sessionName)
+	if err != nil {
+		log.Printf("adopt %s: mirror not up yet, health loop will retry: %v", sessionName, err)
+		return true
+	}
+	sup.mu.Lock()
+	session.ttyd = proc
+	if sup.readinessTimeout <= 0 || sup.readinessPoll <= 0 {
+		session.MarkReadinessTimedOut()
+		sup.mu.Unlock()
+		return true
+	}
+	sup.mu.Unlock()
+	go sup.readinessPollLoop(id, sessionName, defaultPromptMarkers)
+	return true
+}
+
+// freeMirrorPort finds the first port in range that is neither tracked by a live
+// session nor held by a foreign process, for an adopted session whose stamped
+// port cannot be reused.
+func (sup *Supervisor) freeMirrorPort(used map[int]bool) (int, error) {
+	last := sup.portBase + sup.portCount - 1
+	for p := sup.portBase; p <= last; p++ {
+		if !used[p] && sup.cmd.PortAvailable(p) {
+			return p, nil
+		}
+	}
+	return 0, fmt.Errorf("no free mirror port in %d-%d", sup.portBase, last)
+}
+
+// sweepStaleMirror terminates a ttyd left listening on a session's stamped port by
+// a previous server (crash, SIGKILL). Only a process named ttyd is touched; a
+// foreign listener is left alone and the session gets another port instead.
+func (sup *Supervisor) sweepStaleMirror(port int) {
+	if port <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, _, exit, err := sup.cmd.Run(ctx, "lsof", lsofListenerArgs(port)...)
+	if err != nil || exit != 0 {
+		return
+	}
+	for _, pid := range strings.Fields(out) {
+		comm, _, _, err := sup.cmd.Run(ctx, "ps", psCommandNameArgs(pid)...)
+		if err != nil || !strings.HasSuffix(strings.TrimSpace(comm), "ttyd") {
+			continue
+		}
+		sup.cmd.Run(ctx, "kill", killTermArgs(pid)...)
+	}
+}
+
+// mirrorPortFree re-checks a stamped port shortly after its stale mirror was
+// swept, since the old ttyd needs a moment to release it.
+func (sup *Supervisor) mirrorPortFree(port int) bool {
+	if sup.cmd.PortAvailable(port) {
+		return true
+	}
+	time.Sleep(300 * time.Millisecond)
+	return sup.cmd.PortAvailable(port)
+}
+
+// Detach stops the ttyd mirrors and nothing else: tmux sessions and the agents
+// inside keep running for the next server to adopt. The explicit kill path stays
+// in KillAll (finally cleanup, finally stop, --kill-on-exit).
+func (sup *Supervisor) Detach() {
+	sup.mu.Lock()
+	var procs []Proc
+	for _, s := range sup.sessions {
+		if s.ttyd != nil {
+			procs = append(procs, s.ttyd)
+			s.ttyd = nil
+		}
+	}
+	sup.mu.Unlock()
+	for _, p := range procs {
+		p.Terminate(2 * time.Second)
+	}
 }
 
 func (sup *Supervisor) readinessPollLoop(id, sessionName string, markers []string) {
@@ -653,16 +846,6 @@ func (sup *Supervisor) portSet() map[int]bool {
 		}
 	}
 	return used
-}
-
-func (sup *Supervisor) cleanStaleSessions() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, _, exit, _ := sup.cmd.Run(ctx, "tmux", tmuxListSessionsArgs()...)
-	if exit != 0 {
-		return nil
-	}
-	return fmt.Errorf("stale finally sessions found — run 'finally cleanup' first")
 }
 
 func (sup *Supervisor) runCleanup() {

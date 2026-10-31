@@ -86,7 +86,8 @@ func main() {
 	token := flag.StringP("token", "t", "", "Bearer token for API auth")
 	interactive := flag.BoolP("interactive", "I", true, "Browser terminals accept typing (the default). Use --read-only for a watch-only mirror")
 	readOnly := flag.BoolP("read-only", "R", false, "Watch-only mirror: browser tabs cannot type. Overrides --interactive")
-	cleanupStale := flag.BoolP("cleanup-stale", "C", false, "Cleanup stale sessions on startup")
+	cleanupStale := flag.BoolP("cleanup-stale", "C", false, "Kill sessions left on the tmux socket at startup instead of adopting them")
+	killOnExit := flag.BoolP("kill-on-exit", "x", false, "Kill tmux sessions (agents) when the server exits. Default: they survive for the next server to adopt")
 	jsonOutput := flag.BoolP("json", "j", false, "Output check as JSON")
 	checkCmd := flag.BoolP("check", "k", false, "Run health check and exit")
 	cleanupCmd := flag.BoolP("cleanup", "K", false, "Kill all finally-namespaced tmux sessions and exit")
@@ -121,25 +122,34 @@ func main() {
 
 	if *cleanupStale {
 		runCleanup(cmd)
-	} else if err := sup.cleanStaleSessions(); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
-		fmt.Fprintln(os.Stderr, "run 'finally cleanup' first or relaunch with --cleanup-stale")
+	} else if n, _ := sup.Adopt(); n > 0 {
+		fmt.Fprintf(os.Stdout, "adopted %d running session(s) from tmux\n", n)
 	}
 
 	mux := newMux(sup)
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
 	srv := &http.Server{Addr: addr, Handler: mux}
 
-	sigCtx, sigCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGHUP (terminal closed) takes the same path as SIGTERM/SIGINT: stop serving,
+	// drop the mirrors, leave the agents running for the next server to adopt.
+	sigCtx, sigCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer sigCancel()
 
+	// ListenAndServe returns as soon as Shutdown starts, so main must wait for the
+	// teardown to finish or the process exits with mirrors still running.
+	teardownDone := make(chan struct{})
 	go func() {
+		defer close(teardownDone)
 		<-sigCtx.Done()
 		sup.stopping.Store(true)
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutdownCancel()
 		srv.Shutdown(shutdownCtx)
-		sup.KillAll()
+		if *killOnExit {
+			sup.KillAll()
+		} else {
+			sup.Detach()
+		}
 	}()
 
 	// Start the supervision health loop: restart dead ttyd mirrors, mark dead tmux
@@ -151,4 +161,5 @@ func main() {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 		os.Exit(1)
 	}
+	<-teardownDone
 }

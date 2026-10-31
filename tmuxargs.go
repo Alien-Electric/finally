@@ -54,6 +54,41 @@ func tmuxCapturePaneArgs(sessionName string, history bool) []string {
 	return append(args, "-t", tmuxPaneTarget(sessionName))
 }
 
+// Session identity is stamped on the tmux session itself as user options, so a
+// restarted server can rebuild its registry from tmux alone (tmux is the store).
+const (
+	optName    = "@finally_name"
+	optCmd     = "@finally_cmd"
+	optCwd     = "@finally_cwd"
+	optPort    = "@finally_port"
+	optCreated = "@finally_created"
+)
+
+// Option targets take a plain session name: tmux rejects the `=` exact-match
+// prefix here ("no such session: =finally-s1"). An exact name still wins over a
+// prefix match, so finally-s1 never resolves to finally-s10.
+func tmuxSetOptionArgs(sessionName, key, value string) []string {
+	return []string{"-L", tmuxSocket, "set-option", "-t", sessionName, key, value}
+}
+
+func tmuxShowOptionArgs(sessionName, key string) []string {
+	return []string{"-L", tmuxSocket, "show-options", "-v", "-t", sessionName, key}
+}
+
+// A stale mirror is found by its port, not its argv: ttyd rewrites argv while
+// parsing `-t key=value`, so the trailing `-t =<session>` is invisible to pkill.
+func lsofListenerArgs(port int) []string {
+	return []string{"-ti", "tcp:" + strconv.Itoa(port), "-sTCP:LISTEN"}
+}
+
+func psCommandNameArgs(pid string) []string {
+	return []string{"-o", "comm=", "-p", pid}
+}
+
+func killTermArgs(pid string) []string {
+	return []string{"-TERM", pid}
+}
+
 func tmuxHasSessionArgs(sessionName string) []string {
 	return []string{"-L", "finally", "has-session", "-t", "=" + sessionName}
 }
