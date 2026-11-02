@@ -241,13 +241,16 @@ func (c *apiClient) prompt(id, content string, noVerify bool) (int, error) {
 // capture fetches a session's current pane content. lines > 0 limits to the last N
 // lines; history includes the scrollback. Both are passed as query params so the
 // server does the tmux capture and trimming.
-func (c *apiClient) capture(id string, lines int, history bool) (string, error) {
+func (c *apiClient) capture(id string, lines int, history, ansi bool) (string, error) {
 	q := url.Values{}
 	if lines > 0 {
 		q.Set("lines", strconv.Itoa(lines))
 	}
 	if history {
 		q.Set("history", "true")
+	}
+	if ansi {
+		q.Set("ansi", "true")
 	}
 	path := "/sessions/" + id + "/capture"
 	if len(q) > 0 {
@@ -464,6 +467,7 @@ func runCaptureCommand(args []string) {
 	name := fs.String("name", "", "Exact session name to capture")
 	lines := fs.IntP("lines", "n", 0, "Only the last N lines (default: full visible pane)")
 	history := fs.Bool("history", false, "Include scrollback, not just the visible pane")
+	ansi := fs.Bool("ansi", false, "Keep colour and dim attributes (tmux -e); dim text in the input box is a suggestion, not typing")
 	port := fs.IntP("port", "p", 8088, "Supervisor HTTP port")
 	token := fs.StringP("token", "t", "", "Bearer token if the server requires one")
 	fs.Parse(args)
@@ -482,7 +486,7 @@ func runCaptureCommand(args []string) {
 	if err != nil {
 		fail(err.Error())
 	}
-	out, err := client.capture(id, *lines, *history)
+	out, err := client.capture(id, *lines, *history, *ansi)
 	if err != nil {
 		fail(err.Error())
 	}

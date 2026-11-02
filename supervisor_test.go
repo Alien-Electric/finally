@@ -128,7 +128,7 @@ func TestCapture_ReturnsVisiblePane(t *testing.T) {
 	sup, fc := newFakeSupervisor()
 	setupSession(fc, sup, t, "s1")
 	fc.RunResults["tmux -L finally capture-pane -p -t =finally-s1:0.0"] = RunCallResult{Stdout: "line1\nline2\n", Exit: 0}
-	out, err := sup.Capture("s1", 0, false)
+	out, err := sup.Capture("s1", 0, false, false)
 	if err != nil {
 		t.Fatalf("capture failed: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestCapture_HistoryIncludesScrollback(t *testing.T) {
 	sup, fc := newFakeSupervisor()
 	setupSession(fc, sup, t, "s1")
 	fc.RunResults["tmux -L finally capture-pane -p -S - -t =finally-s1:0.0"] = RunCallResult{Stdout: "old\nnew\n", Exit: 0}
-	out, err := sup.Capture("s1", 0, true)
+	out, err := sup.Capture("s1", 0, true, false)
 	if err != nil {
 		t.Fatalf("capture failed: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestCapture_LastNLinesTrims(t *testing.T) {
 	sup, fc := newFakeSupervisor()
 	setupSession(fc, sup, t, "s1")
 	fc.RunResults["tmux -L finally capture-pane -p -t =finally-s1:0.0"] = RunCallResult{Stdout: "a\nb\nc\nd\n", Exit: 0}
-	out, err := sup.Capture("s1", 2, false)
+	out, err := sup.Capture("s1", 2, false, false)
 	if err != nil {
 		t.Fatalf("capture failed: %v", err)
 	}
@@ -165,7 +165,7 @@ func TestCapture_LastNLinesTrims(t *testing.T) {
 
 func TestCapture_UnknownSessionErrors(t *testing.T) {
 	sup, _ := newFakeSupervisor()
-	if _, err := sup.Capture("nope", 0, false); err == nil {
+	if _, err := sup.Capture("nope", 0, false, false); err == nil {
 		t.Fatal("expected error for unknown session")
 	}
 }
@@ -174,7 +174,7 @@ func TestCapture_TmuxFailureErrors(t *testing.T) {
 	sup, fc := newFakeSupervisor()
 	setupSession(fc, sup, t, "s1")
 	fc.RunResults["tmux -L finally capture-pane -p -t =finally-s1:0.0"] = RunCallResult{Exit: 1}
-	if _, err := sup.Capture("s1", 0, false); err == nil {
+	if _, err := sup.Capture("s1", 0, false, false); err == nil {
 		t.Fatal("expected error when tmux capture-pane exits non-zero")
 	}
 }

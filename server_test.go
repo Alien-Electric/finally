@@ -242,3 +242,25 @@ func TestServer_GetRoot(t *testing.T) {
 		t.Error("expected text/html content type")
 	}
 }
+
+// GET /sessions/{id}/capture?ansi=true keeps the SGR attributes (tmux -e): dim text in an agent's
+// input box is a suggestion the TUI renders, not text the human typed, and only the attributes tell.
+func TestServer_CaptureEndpointAnsi(t *testing.T) {
+	sup, fc, srv := newTestServer()
+	defer srv.Close()
+	setupSession(fc, sup, t, "s1")
+	fc.RunResults["tmux -L finally capture-pane -p -e -t =finally-s1:0.0"] = RunCallResult{Stdout: "❯ \x1b[2msuggested\x1b[22m\n", Exit: 0}
+	resp, err := http.Get(srv.URL + "/sessions/s1/capture?ansi=true")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var body map[string]string
+	json.NewDecoder(resp.Body).Decode(&body)
+	if body["content"] != "❯ \x1b[2msuggested\x1b[22m\n" {
+		t.Errorf("ansi capture must return the attributes untouched: %q", body["content"])
+	}
+}

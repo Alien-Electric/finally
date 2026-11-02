@@ -45,9 +45,13 @@ func tmuxCaptureVisibleArgs(sessionName string) []string {
 
 // tmuxCapturePaneArgs builds a capture-pane command for `finally capture`. With
 // history it adds -S - so the full scrollback is captured; otherwise only the
-// visible pane is returned (same range the readiness gate reads).
-func tmuxCapturePaneArgs(sessionName string, history bool) []string {
+// visible pane is returned (same range the readiness gate reads). With ansi it adds
+// -e, keeping the SGR attributes so a reader can tell dim (suggested) text from typed text.
+func tmuxCapturePaneArgs(sessionName string, history, ansi bool) []string {
 	args := []string{"-L", tmuxSocket, "capture-pane", "-p"}
+	if ansi {
+		args = append(args, "-e")
+	}
 	if history {
 		args = append(args, "-S", "-")
 	}

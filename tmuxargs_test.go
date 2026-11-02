@@ -84,7 +84,7 @@ func TestTmuxArgs_CaptureVisible(t *testing.T) {
 }
 
 func TestTmuxArgs_CapturePaneVisible(t *testing.T) {
-	args := tmuxCapturePaneArgs("finally-s1", false)
+	args := tmuxCapturePaneArgs("finally-s1", false, false)
 	if args[0] != "-L" || args[1] != tmuxSocket {
 		t.Errorf("missing -L finally namespace: %v", args)
 	}
@@ -100,7 +100,7 @@ func TestTmuxArgs_CapturePaneVisible(t *testing.T) {
 }
 
 func TestTmuxArgs_CapturePaneHistory(t *testing.T) {
-	args := tmuxCapturePaneArgs("finally-s1", true)
+	args := tmuxCapturePaneArgs("finally-s1", true, false)
 	if !hasArgSequence(args, "-S", "-") {
 		t.Errorf("history capture must request full scrollback (-S -): %v", args)
 	}
@@ -224,5 +224,21 @@ func TestTtydArgs_MacOptionDragForcesNativeSelection(t *testing.T) {
 		if !hasArgSequence(args, "-t", "macOptionClickForcesSelection=true") {
 			t.Errorf("writable=%v: expected macOptionClickForcesSelection option: %v", writable, args)
 		}
+	}
+}
+
+// `finally capture --ansi` keeps the pane's SGR attributes (tmux -e) so a reader can tell dim
+// suggestion text in an agent's input box from text the human typed.
+func TestTmuxArgs_CapturePaneAnsi(t *testing.T) {
+	args := tmuxCapturePaneArgs("finally-s1", false, true)
+	if !hasArg(args, "-e") {
+		t.Errorf("ansi capture must pass -e: %v", args)
+	}
+	if args[len(args)-1] != tmuxPaneTarget("finally-s1") {
+		t.Errorf("expected pane target last, got %s", args[len(args)-1])
+	}
+	plain := tmuxCapturePaneArgs("finally-s1", false, false)
+	if hasArg(plain, "-e") {
+		t.Errorf("default capture must stay plain text: %v", plain)
 	}
 }

@@ -279,7 +279,7 @@ func TestIntegration_CapturePaneRealTmux(t *testing.T) {
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		out, err := sup.Capture(s.ID, 0, false)
+		out, err := sup.Capture(s.ID, 0, false, false)
 		if err != nil {
 			t.Fatalf("capture failed: %v", err)
 		}

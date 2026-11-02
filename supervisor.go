@@ -520,7 +520,7 @@ func (sup *Supervisor) SendKeys(id, text string, enter bool) error {
 // Capture returns the current terminal output of a session's pane. history includes
 // the scrollback (capture-pane -S -); otherwise only the visible pane is returned.
 // lines > 0 trims the result to the last N lines. An unknown id is an error.
-func (sup *Supervisor) Capture(id string, lines int, history bool) (string, error) {
+func (sup *Supervisor) Capture(id string, lines int, history, ansi bool) (string, error) {
 	sup.mu.Lock()
 	_, ok := sup.sessions[id]
 	if !ok {
@@ -532,7 +532,7 @@ func (sup *Supervisor) Capture(id string, lines int, history bool) (string, erro
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxCapturePaneArgs(sessionName, history)...)
+	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxCapturePaneArgs(sessionName, history, ansi)...)
 	if err != nil {
 		return "", err
 	}

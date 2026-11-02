@@ -76,7 +76,7 @@ STATUS  (finally status [--json])
         claude-3K  [s1]  ready/observed    http://127.0.0.1:7681  tmux:finally:finally-s1
         codex-fV   [s2]  starting/pending  http://127.0.0.1:7682  tmux:finally:finally-s2
 
-CAPTURE  (finally capture [seat] [--lines N] [--history]   |   finally capture --name N)
+CAPTURE  (finally capture [seat] [--lines N] [--history] [--ansi]   |   finally capture --name N)
   Print a session's current terminal output to stdout — no shelling out to tmux by
   hand. Same targeting as prompt:
     [seat]       Seat type (e.g. grok): captures the ONLY open session of that type;
@@ -84,6 +84,8 @@ CAPTURE  (finally capture [seat] [--lines N] [--history]   |   finally capture -
     --name N     Exact session name to capture.
     --lines N    Only the last N lines (default: full visible pane).
     --history    Include scrollback, not just the visible pane.
+    --ansi       Keep colour and dim attributes (tmux -e). Dim text in an agent's input box is the
+                 TUI's grey suggestion, not something the human typed; only the attributes tell.
   Examples:
     finally capture grok                 # the one grok seat's visible pane
     finally capture --name codex-Jz      # a specific seat

@@ -126,7 +126,8 @@ func newMux(sup *Supervisor) *http.ServeMux {
 			lines = n
 		}
 		history := r.URL.Query().Get("history") == "true"
-		content, err := sup.Capture(id, lines, history)
+		ansi := r.URL.Query().Get("ansi") == "true"
+		content, err := sup.Capture(id, lines, history, ansi)
 		if err != nil {
 			writeErr(w, 500, fmt.Sprintf("capture failed: %v", err))
 			return
