@@ -16,6 +16,7 @@ USAGE
   finally server [flags]       Start the supervisor (HTTP server on 127.0.0.1:PORT)
   finally run <seat> [flags]   Create/list an agent session (seat = agent name)
   finally status [flags]       Show server status + every session and its state
+  finally instances            List every finally server running on this machine (read-only)
   finally prompt [seat] [flags]Send a prompt to a session
   finally capture [seat][flags]Print a session's current terminal output
   finally stop [seat] [flags]  Stop a session
@@ -36,8 +37,9 @@ INSTANCES (--instance <name>, 1-32 of [a-z0-9-])
   --port/-p, --port-base/-b, --port-count/-c override the derived values.
   The tmux socket lives at $TMUX_TMPDIR/tmux-<uid>/<socket> (/tmp when TMUX_TMPDIR is unset).
   Every client command (run, status, prompt, capture, stop, stop-server) takes:
-    --instance <name>  Instance to talk to (default: the legacy `default`; required
-                       for stop-server, which refuses without it).
+    --instance <name>  Instance to talk to (default: the legacy `default`; `finally status`
+                       with neither --instance nor --port lists the running servers instead;
+                       required for stop-server, which refuses without it).
     --port, -p <n>     HTTP port (default 0 = derived from --instance).
     --token, -t <str>  Bearer token if the server requires one.
   It first GETs /status and refuses unless the server answers as that instance
@@ -93,7 +95,7 @@ PROMPT  (finally prompt [seat] --content C   |   finally prompt --name N --conte
     finally prompt --name grok-fV --content "now critique it"
     finally prompt --name codex-Jz --content "2" --no-verify # answer a menu, no verify
 
-STATUS  (finally status [--json])
+STATUS  (finally status [--instance I] [--port P] [--json])
   Show the server line (up, instance, interactive vs read-only, boot id) then every session
   with its id, status/readiness, mirror URL, and exact tmux handle. Read-only —
   creates nothing. The trailing tmux:<socket>:<session> field is the literal
@@ -101,12 +103,26 @@ STATUS  (finally status [--json])
   zero guessing (or just use `finally capture`). --json adds tmux_socket +
   tmux_session fields to every session.
     --json   Emit the raw /status payload instead of the text summary.
+  With neither --instance nor --port it does not guess: it prints the `finally instances`
+  list and, per server, the exact command that reaches it (exit 0):
+    try: finally status --instance <name> [-p <port>] [-t <token>]
+  (-p when the server listens on another port than its name derives, -t <token> when /status
+  needs a token; the token itself is never printed), or `no finally server running` (exit 1).
   Example:
-    finally status
+    finally status --instance default
       finally server: up on http://127.0.0.1:8088  (instance default, interactive, boot Z6RdWdYe)
         2 session(s):
         claude-3K  [s1]  ready/observed    http://127.0.0.1:7681  tmux:finally:finally-s1
         codex-fV   [s2]  starting/pending  http://127.0.0.1:7682  tmux:finally:finally-s2
+
+INSTANCES  (finally instances)
+  One row per finally server of this user: instance name, HTTP URL, pid, tmux socket path,
+  and its session count (or `token required` / `no answer`). Read-only, exit 0.
+  Example:
+    finally instances
+      2 finally server(s) running:
+        default  http://127.0.0.1:8088  pid 4100  socket /tmp/tmux-501/finally  2 session(s)
+        demo  http://127.0.0.1:18814  pid 4200  socket /tmp/tmux-501/finally-demo  token required
 
 CAPTURE  (finally capture [seat] [--lines N] [--history] [--ansi]   |   finally capture --name N)
   Print a session's current terminal output to stdout — no shelling out to tmux by

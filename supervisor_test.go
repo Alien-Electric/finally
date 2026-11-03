@@ -111,16 +111,123 @@ func TestCreate_InjectsEnvViaNewSessionE(t *testing.T) {
 }
 
 func TestCreate_TtydServingRequired(t *testing.T) {
-	sup, fc := newFakeSupervisor()
-	fc.RunResults = map[string]RunCallResult{
-		"tmux -L finally new-session -d -s finally-s1 -x 200 -y 50":     {Exit: 0},
-		"tmux -L finally send-keys -t =finally-s1:0.0 -l -- echo hello": {Exit: 0},
-		"tmux -L finally send-keys -t =finally-s1:0.0 Enter":            {Exit: 0},
-	}
-	fc.Ports[7681] = false
+	sup, _ := newMirrorRaceSupervisor(false, true)
 	_, err := sup.Create("test", "echo hello", "", nil, "")
-	if err == nil {
-		t.Fatal("expected error when ttyd not serving")
+	if err == nil || !strings.Contains(err.Error(), "not serving") {
+		t.Fatalf("expected 'not serving' when ttyd dies, got %v", err)
+	}
+}
+
+// mirrorRaceCommander lands a health tick inside the first ttyd spawn (tick) and
+// can make that first ttyd exit at once (firstDies), the bind race of the
+// 2026-11-03 boot incident. Every later spawn is a plain FakeCommander spawn.
+type mirrorRaceCommander struct {
+	*FakeCommander
+	sup       *Supervisor
+	tick      bool
+	firstDies bool
+	spawned   bool
+}
+
+// Spawn delegates to the fake and, on the first ttyd only, runs the tick and the death.
+func (rc *mirrorRaceCommander) Spawn(name string, args ...string) (Proc, error) {
+	p, err := rc.FakeCommander.Spawn(name, args...)
+	if err != nil || name != "ttyd" || rc.spawned {
+		return p, err
+	}
+	rc.spawned = true
+	if rc.tick {
+		rc.sup.Tick()
+	}
+	if rc.firstDies {
+		p.(*FakeProc).SetAlive(false)
+	}
+	return p, err
+}
+
+// newMirrorRaceSupervisor is newFakeSupervisor with a mirrorRaceCommander wired in.
+func newMirrorRaceSupervisor(tick, firstDies bool) (*Supervisor, *FakeCommander) {
+	sup, fc := newFakeSupervisor()
+	rc := &mirrorRaceCommander{FakeCommander: fc, sup: sup, tick: tick, firstDies: firstDies}
+	sup.cmd = rc
+	return sup, fc
+}
+
+// ttydSpawns counts the ttyd processes the fake was asked to start.
+func ttydSpawns(fc *FakeCommander) int {
+	n := 0
+	for _, c := range fc.SpawnCalls {
+		if c.Name == "ttyd" {
+			n++
+		}
+	}
+	return n
+}
+
+func TestCreate_HealthTickDuringFailedCreateLeavesNoMirror(t *testing.T) {
+	sup, fc := newMirrorRaceSupervisor(true, true)
+	_, err := sup.Create("test", "echo hello", "", nil, "")
+	if err == nil || !strings.Contains(err.Error(), "not serving") {
+		t.Fatalf("expected 'not serving', got %v", err)
+	}
+	if n := ttydSpawns(fc); n != 1 {
+		t.Errorf("expected exactly one ttyd spawn (Create's own), got %d", n)
+	}
+	for i, p := range fc.Spawned {
+		if p.Alive() {
+			t.Errorf("ttyd #%d still alive after Create failed: orphan on the port", i)
+		}
+	}
+}
+
+func TestCreate_HealthTickDuringCreateSpawnsNoSecondMirror(t *testing.T) {
+	sup, fc := newMirrorRaceSupervisor(true, false)
+	s, err := sup.Create("test", "echo hello", "", nil, "")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if n := ttydSpawns(fc); n != 1 {
+		t.Errorf("expected exactly one ttyd spawn (Create's own), got %d", n)
+	}
+	for i, p := range fc.Spawned {
+		if p.Alive() && Proc(p) != s.ttyd {
+			t.Errorf("ttyd #%d alive but not tracked by the session: orphan", i)
+		}
+	}
+}
+
+func TestCreate_CommandDiesDuringCreateStillReportsTerminated(t *testing.T) {
+	sup, fc := newMirrorRaceSupervisor(true, false)
+	fc.RunResults["tmux -L finally has-session -t =finally-s1"] = RunCallResult{Exit: 1}
+	_, err := sup.Create("test", "echo hello", "", nil, "")
+	if err == nil || !strings.Contains(err.Error(), "session terminated during creation") {
+		t.Fatalf("expected 'session terminated during creation', got %v", err)
+	}
+	for i, p := range fc.Spawned {
+		if p.Alive() {
+			t.Errorf("ttyd #%d still alive after the session died during creation", i)
+		}
+	}
+}
+
+func TestAdopt_MirrorFailureLeftToHealthTick(t *testing.T) {
+	sup, fc := newMirrorRaceSupervisor(false, true)
+	fc.RunResults["tmux -L finally list-sessions -F #{session_name}"] = RunCallResult{Stdout: "finally-s1\n"}
+	stampedSession(fc, "s1", "a", "sh", "", "7681")
+	n, _ := sup.Adopt()
+	s, ok := sup.Get("s1")
+	if n != 1 || !ok || s.ttyd != nil {
+		t.Fatalf("expected s1 adopted with no mirror yet, n=%d ok=%v", n, ok)
+	}
+	sup.Tick()
+	sup.mu.Lock()
+	ttyd := s.ttyd
+	sup.mu.Unlock()
+	if ttyd == nil || !ttyd.Alive() {
+		t.Error("expected the health tick to start the adopted session's mirror")
+	}
+	if n := ttydSpawns(fc); n != 2 {
+		t.Errorf("expected two ttyd spawns (adopt's failed one + the tick's), got %d", n)
 	}
 }
 
@@ -294,6 +401,52 @@ func TestLastNLines(t *testing.T) {
 		if got := lastNLines(c.in, c.n); got != c.want {
 			t.Errorf("lastNLines(%q,%d)=%q want %q", c.in, c.n, got, c.want)
 		}
+	}
+}
+
+func TestCreate_OccupiedPortSweepsOwnStaleMirror(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	fc.Ports[7681] = false
+	fc.RunResults["lsof -ti tcp:7681 -sTCP:LISTEN"] = RunCallResult{Stdout: "4242\n"}
+	fc.RunResults["ps -ww -o command= -p 4242"] = RunCallResult{Stdout: "/opt/homebrew/bin/" + psView(ttydSpawnArgs(sup.socketPath, 7681, "finally-s1", true)) + "\n"}
+	fc.RunResults["kill -TERM 4242"] = RunCallResult{}
+	s, err := sup.Create("test", "echo hello", "", nil, "")
+	if err != nil {
+		t.Fatalf("create on a port held by our own stale mirror: %v", err)
+	}
+	if n := len(runCallsWith(fc, "kill", "-TERM 4242")); n != 1 {
+		t.Errorf("expected our stale mirror terminated once, got %d kill calls", n)
+	}
+	if s.Port != 7682 {
+		t.Errorf("expected next port 7682 while the static fake keeps 7681 busy, got %d", s.Port)
+	}
+}
+
+func TestCreate_OccupiedByForeignListenerTakesNextPort(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	fc.Ports[7681] = false
+	fc.RunResults["lsof -ti tcp:7681 -sTCP:LISTEN"] = RunCallResult{Stdout: "4343\n"}
+	fc.RunResults["ps -ww -o command= -p 4343"] = RunCallResult{Stdout: "node server.js\n"}
+	s, err := sup.Create("test", "echo hello", "", nil, "")
+	if err != nil {
+		t.Fatalf("create on a port held by a foreign listener: %v", err)
+	}
+	if n := len(runCallsWith(fc, "kill")); n != 0 {
+		t.Errorf("a foreign listener must never be killed, got %d kill calls", n)
+	}
+	if s.Port != 7682 {
+		t.Errorf("expected next port 7682, got %d", s.Port)
+	}
+}
+
+func TestCreate_EveryPortHeldNamesTheRange(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	for p := 7681; p <= 7780; p++ {
+		fc.Ports[p] = false
+	}
+	_, err := sup.Create("test", "echo hello", "", nil, "")
+	if err == nil || !strings.Contains(err.Error(), "occupied") || !strings.Contains(err.Error(), "no free mirror port in 7681-7780") {
+		t.Fatalf("expected occupied + range in the error, got %v", err)
 	}
 }
 

@@ -313,6 +313,84 @@ func TestIntegration_PortExternallyOccupiedSkipped(t *testing.T) {
 	}
 }
 
+func TestIntegration_CreateSweepsOwnOrphanMirror(t *testing.T) {
+	rc := &RealCommander{}
+	port := integrationFreePort(t, rc)
+	if !rc.PortAvailable(port + 1) {
+		t.Fatalf("port %d busy: the test needs %d and %d free", port+1, port, port+1)
+	}
+	orphan, err := rc.Spawn("ttyd", ttydSpawnArgs(tmuxSocketPath(os.Getenv("TMUX_TMPDIR"), os.Getuid(), "finally"), port, "finally-s9", false)...)
+	if err != nil {
+		t.Fatalf("spawn orphan ttyd: %v", err)
+	}
+	sup := NewSupervisor(rc, port, 2, 1*time.Second, 0, 0, "")
+	t.Cleanup(func() {
+		sup.KillAll()
+		orphan.Terminate(time.Second)
+	})
+	if !eventually(func() bool { return rc.DialPort(context.Background(), port, 300*time.Millisecond) }) {
+		t.Fatalf("orphan ttyd never served on %d", port)
+	}
+	if _, err := sup.Create("sh", "echo sweep", "", nil, ""); err != nil {
+		t.Fatalf("create with our own orphan mirror on %d: %v", port, err)
+	}
+	gone := false
+	for i := 0; i < 20 && !gone; i++ {
+		gone = !orphan.Alive()
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !gone {
+		t.Errorf("our orphan mirror on %d survived Create", port)
+	}
+}
+
+// realRaceCommander runs one health tick just before the first real ttyd spawn,
+// the 2026-11-03 boot ordering, and records every ttyd it starts.
+type realRaceCommander struct {
+	*RealCommander
+	sup    *Supervisor
+	ticked bool
+	procs  []Proc
+}
+
+// Spawn ticks once before the first ttyd, then starts it for real and records it.
+func (rc *realRaceCommander) Spawn(name string, args ...string) (Proc, error) {
+	if name == "ttyd" && !rc.ticked {
+		rc.ticked = true
+		rc.sup.Tick()
+	}
+	p, err := rc.RealCommander.Spawn(name, args...)
+	if err == nil && name == "ttyd" {
+		rc.procs = append(rc.procs, p)
+	}
+	return p, err
+}
+
+func TestIntegration_HealthTickDuringCreateLeavesNoOrphan(t *testing.T) {
+	rc := &realRaceCommander{RealCommander: &RealCommander{}}
+	port := integrationFreePort(t, rc.RealCommander)
+	sup := NewSupervisor(rc, port, 1, 1*time.Second, 0, 0, "")
+	rc.sup = sup
+	t.Cleanup(func() {
+		sup.KillAll()
+		for _, p := range rc.procs {
+			p.Terminate(time.Second)
+		}
+	})
+	s, err := sup.Create("sh", "echo race", "", nil, "")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if len(rc.procs) != 1 {
+		t.Errorf("expected exactly one ttyd (Create's own), got %d", len(rc.procs))
+	}
+	for i, p := range rc.procs {
+		if p.Alive() && p != s.ttyd {
+			t.Errorf("ttyd #%d (pid %d) alive but not tracked by the session: orphan", i, p.Pid())
+		}
+	}
+}
+
 func TestIntegration_TtydAutoRestartSamePort(t *testing.T) {
 	rc := &RealCommander{}
 	port := integrationFreePort(t, rc)

@@ -96,8 +96,15 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 		return nil, fmt.Errorf("port exhausted: %w", err)
 	}
 	if !sup.cmd.PortAvailable(port) {
-		sup.mu.Unlock()
-		return nil, fmt.Errorf("port %d externally occupied", port)
+		sup.sweepStaleMirror(port)
+		if !sup.mirrorPortFree(port) {
+			free, err := sup.freeMirrorPort(used)
+			if err != nil {
+				sup.mu.Unlock()
+				return nil, fmt.Errorf("port %d externally occupied and %w", port, err)
+			}
+			port = free
+		}
 	}
 	used[port] = true
 	session := &Session{
@@ -112,6 +119,7 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 		ReadyMarker: readyMarker,
 		CreatedAt:   sup.cmd.Now(),
 		generation:  0,
+		creating:    true,
 	}
 	sessionName := tmuxSessionName(id)
 	sup.sessions[id] = session
@@ -173,6 +181,7 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 		return nil, fmt.Errorf("session terminated during creation")
 	}
 	s.ttyd = ttydProc
+	s.creating = false
 	markers := defaultPromptMarkers
 	if s.ReadyMarker != "" {
 		markers = []string{s.ReadyMarker}
@@ -794,7 +803,7 @@ func (sup *Supervisor) tickSession(s *Session) {
 		now := sup.cmd.Now()
 		sup.mu.Lock()
 		s2, ok := sup.sessions[s.ID]
-		if !ok || s2.Status.IsTerminal() {
+		if !ok || s2.Status.IsTerminal() || s2.creating {
 			sup.mu.Unlock()
 			return
 		}

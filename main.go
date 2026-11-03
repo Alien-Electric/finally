@@ -131,6 +131,9 @@ func main() {
 		case "status":
 			runStatusCommand(rest[1:])
 			return
+		case "instances":
+			runInstancesCommand(rest[1:])
+			return
 		case "capture":
 			runCaptureCommand(rest[1:])
 			return

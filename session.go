@@ -45,6 +45,7 @@ type Session struct {
 	CreatedAt    time.Time
 	TerminalAt   time.Time
 	generation   int64
+	creating     bool
 }
 
 func (s *Session) TmuxAlive() bool {

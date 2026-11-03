@@ -449,13 +449,19 @@ func runRunCommand(args []string) {
 	}
 }
 
-// runStatusCommand implements `finally status`: server status + every session.
+// runStatusCommand implements `finally status`: server status + every session; with no
+// --instance and no --port it lists the running servers and how to reach each.
 func runStatusCommand(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	tg := addTargetFlags(fs)
 	jsonOut := fs.BoolP("json", "j", false, "Output raw JSON instead of the text summary")
 	fs.Parse(args)
 
+	if statusListsInstances(fs) {
+		text, code := statusWithoutTarget(liveServers())
+		fmt.Print(text)
+		os.Exit(code)
+	}
 	client, st, err := connect(*tg)
 	if err != nil {
 		fail(err.Error())

@@ -51,3 +51,12 @@ func TestHelpText_DocumentsInstanceCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestHelpText_DocumentsInstancesCommand(t *testing.T) {
+	help := helpText()
+	for _, want := range []string{"finally instances", "try: finally status --instance", "-p <port>", "-t <token>"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("help must document %q", want)
+		}
+	}
+}
