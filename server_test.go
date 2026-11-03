@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -262,5 +263,100 @@ func TestServer_CaptureEndpointAnsi(t *testing.T) {
 	json.NewDecoder(resp.Body).Decode(&body)
 	if body["content"] != "❯ \x1b[2msuggested\x1b[22m\n" {
 		t.Errorf("ansi capture must return the attributes untouched: %q", body["content"])
+	}
+}
+
+func TestServer_StatusReportsInstance(t *testing.T) {
+	sup, _, srv := newTestServer()
+	defer srv.Close()
+	sup.instance = "chameleon"
+	resp, err := http.Get(srv.URL + "/status")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	var body map[string]any
+	json.NewDecoder(resp.Body).Decode(&body)
+	if body["instance"] != "chameleon" {
+		t.Errorf("status must report instance chameleon, got %v", body)
+	}
+}
+
+// postShutdown sends POST /shutdown with body; header pairs are set on the request.
+func postShutdown(t *testing.T, url, body string, header ...string) (int, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest("POST", url+"/shutdown", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	for i := 0; i+1 < len(header); i += 2 {
+		req.Header.Set(header[i], header[i+1])
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	var got map[string]any
+	json.NewDecoder(resp.Body).Decode(&got)
+	return resp.StatusCode, got
+}
+
+func countingStop(sup *Supervisor) *atomic.Int32 {
+	var calls atomic.Int32
+	sup.stop = func() { calls.Add(1) }
+	return &calls
+}
+
+func TestServer_ShutdownRefusesAnotherInstance(t *testing.T) {
+	sup, _, srv := newTestServer()
+	defer srv.Close()
+	sup.instance = "chameleon"
+	calls := countingStop(sup)
+	code, body := postShutdown(t, srv.URL, `{"instance":"default"}`)
+	if code != 409 || body["error"] != `this is finally instance "chameleon", not "default"` {
+		t.Errorf("expected 409 naming both instances, got %d %v", code, body)
+	}
+	if calls.Load() != 0 {
+		t.Error("a mismatched shutdown must stop nothing")
+	}
+}
+
+func TestServer_ShutdownStopsItsOwnInstance(t *testing.T) {
+	sup, _, srv := newTestServer()
+	defer srv.Close()
+	sup.instance = "chameleon"
+	calls := countingStop(sup)
+	code, body := postShutdown(t, srv.URL, `{"instance":"chameleon"}`)
+	if code != 200 || body["stopping"] != true || body["instance"] != "chameleon" {
+		t.Errorf("expected 200 stopping chameleon, got %d %v", code, body)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("expected stop called once, got %d", calls.Load())
+	}
+}
+
+func TestServer_ShutdownGuards(t *testing.T) {
+	sup, _, srv := newTestServer()
+	defer srv.Close()
+	sup.instance = "chameleon"
+	calls := countingStop(sup)
+
+	// A request with no Origin passes validateOrigin (security.go); a foreign one does not.
+	if code, _ := postShutdown(t, srv.URL, `{"instance":"chameleon"}`, "Origin", "http://evil.example"); code != 403 {
+		t.Errorf("foreign Origin: expected 403, got %d", code)
+	}
+	if code, _ := postShutdown(t, srv.URL, `{"instance":"chameleon"}`, "Content-Type", "text/plain"); code != 403 {
+		t.Errorf("text/plain: expected 403, got %d", code)
+	}
+	if code, _ := postShutdown(t, srv.URL, `{"instance":"chameleon","force":true}`); code != 400 {
+		t.Errorf("unknown field: expected 400, got %d", code)
+	}
+	if calls.Load() != 0 {
+		t.Errorf("refused requests must stop nothing, got %d", calls.Load())
+	}
+	unwired, _, srv2 := newTestServer()
+	defer srv2.Close()
+	unwired.instance = "chameleon"
+	if code, _ := postShutdown(t, srv2.URL, `{"instance":"chameleon"}`); code != 503 {
+		t.Errorf("no stop hook: expected 503, got %d", code)
 	}
 }

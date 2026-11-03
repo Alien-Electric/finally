@@ -24,6 +24,10 @@ type sendKeysReq struct {
 	NoVerify bool   `json:"no_verify,omitempty"`
 }
 
+type shutdownReq struct {
+	Instance string `json:"instance"`
+}
+
 func newMux(sup *Supervisor) *http.ServeMux {
 	_ = sup
 	mux := http.NewServeMux()
@@ -46,7 +50,35 @@ func newMux(sup *Supervisor) *http.ServeMux {
 			writeErr(w, 403, "forbidden")
 			return
 		}
-		writeJSON(w, 200, map[string]any{"sessions": sup.StatusSnapshot(), "boot_id": sup.bootID, "writable": sup.writable})
+		writeJSON(w, 200, map[string]any{"instance": sup.instance, "sessions": sup.StatusSnapshot(), "boot_id": sup.bootID, "writable": sup.writable})
+	})
+
+	// POST /shutdown stops this server only when the body names its own instance,
+	// so a stop aimed at one instance never lands on another that took its port.
+	// The response is written first; stop then runs the SIGTERM path (detach mirrors).
+	mux.HandleFunc("POST /shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if !validateHost(r) || !validateToken(r, sup.token) || !validateContentType(r) || !validateOrigin(r) {
+			writeErr(w, 403, "forbidden")
+			return
+		}
+		maxBytesReader(r, 4<<10)
+		var req shutdownReq
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeErr(w, 400, fmt.Sprintf("invalid request: %v", err))
+			return
+		}
+		if sup.stop == nil {
+			writeErr(w, 503, "shutdown is not available on this server")
+			return
+		}
+		if req.Instance != sup.instance {
+			writeErr(w, 409, fmt.Sprintf("this is finally instance %q, not %q", sup.instance, req.Instance))
+			return
+		}
+		writeJSON(w, 200, map[string]any{"stopping": true, "instance": sup.instance})
+		sup.stop()
 	})
 
 	mux.HandleFunc("GET /sessions", func(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +100,7 @@ func newMux(sup *Supervisor) *http.ServeMux {
 			writeErr(w, 404, "session not found")
 			return
 		}
-		writeJSON(w, 200, statusViewFromSession(s))
+		writeJSON(w, 200, statusViewFromSession(s, sup.socket))
 	})
 
 	mux.HandleFunc("POST /sessions", func(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +135,7 @@ func newMux(sup *Supervisor) *http.ServeMux {
 			writeErr(w, 500, fmt.Sprintf("create failed: %v", err))
 			return
 		}
-		writeJSON(w, 201, statusViewFromSession(session))
+		writeJSON(w, 201, statusViewFromSession(session, sup.socket))
 	})
 
 	mux.HandleFunc("GET /sessions/{id}/capture", func(w http.ResponseWriter, r *http.Request) {

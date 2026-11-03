@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,6 +54,10 @@ type Supervisor struct {
 	token            string
 	bootID           string
 	stopping         atomic.Bool
+	instance         string
+	socket           string
+	socketPath       string
+	stop             func()
 }
 
 func NewSupervisor(cmd Commander, portBase, portCount int, healthInterval, readinessTimeout, readinessPoll time.Duration, token string) *Supervisor {
@@ -69,6 +75,9 @@ func NewSupervisor(cmd Commander, portBase, portCount int, healthInterval, readi
 		verifyPollDelay:  500 * time.Millisecond,
 		verifyBackoff:    1 * time.Second,
 		token:            token,
+		instance:         "default",
+		socket:           "finally",
+		socketPath:       tmuxSocketPath(os.Getenv("TMUX_TMPDIR"), os.Getuid(), "finally"),
 	}
 }
 
@@ -109,7 +118,7 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 	sup.mu.Unlock()
 
 	sup.applyServerOptions()
-	tmuxArgs := tmuxNewSessionArgs(sessionName, cwd, withSeatFixedEnv(cmdStr, env))
+	tmuxArgs := tmuxNewSessionArgs(sup.socket, sessionName, cwd, withSeatFixedEnv(cmdStr, env))
 	tmuxCtx, tmuxCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer tmuxCancel()
 	_, _, exit, err := sup.cmd.Run(tmuxCtx, "tmux", tmuxArgs...)
@@ -125,7 +134,7 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 
 	sendKeysCtx, sendKeysCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer sendKeysCancel()
-	_, _, exit, err = sup.cmd.Run(sendKeysCtx, "tmux", tmuxSendKeysLiteralArgs(sessionName, cmdStr)...)
+	_, _, exit, err = sup.cmd.Run(sendKeysCtx, "tmux", tmuxSendKeysLiteralArgs(sup.socket, sessionName, cmdStr)...)
 	if err != nil || exit != 0 {
 		sup.mu.Lock()
 		delete(sup.sessions, id)
@@ -136,7 +145,7 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 
 	enterCtx, enterCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer enterCancel()
-	_, _, exit, err = sup.cmd.Run(enterCtx, "tmux", tmuxSendEnterArgs(sessionName)...)
+	_, _, exit, err = sup.cmd.Run(enterCtx, "tmux", tmuxSendEnterArgs(sup.socket, sessionName)...)
 	if err != nil || exit != 0 {
 		sup.mu.Lock()
 		delete(sup.sessions, id)
@@ -183,7 +192,7 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 // spawnMirror starts the ttyd mirror for a session and waits until it serves on
 // its port. A mirror that never serves is terminated and reported as an error.
 func (sup *Supervisor) spawnMirror(port int, sessionName string) (Proc, error) {
-	proc, err := sup.cmd.Spawn("ttyd", ttydSpawnArgs(port, sessionName, sup.writable)...)
+	proc, err := sup.cmd.Spawn("ttyd", ttydSpawnArgs(sup.socketPath, port, sessionName, sup.writable)...)
 	if err != nil {
 		return nil, fmt.Errorf("ttyd spawn failed: %w", err)
 	}
@@ -218,7 +227,7 @@ func (sup *Supervisor) stampSession(sessionName, name, cmdStr, cwd string, port 
 	}
 	for _, kv := range stamps {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxSetOptionArgs(sessionName, kv[0], kv[1])...)
+		_, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxSetOptionArgs(sup.socket, sessionName, kv[0], kv[1])...)
 		cancel()
 		if err != nil || exit != 0 {
 			log.Printf("stamp %s on %s failed: exit=%d err=%v", kv[0], sessionName, exit, err)
@@ -229,7 +238,7 @@ func (sup *Supervisor) stampSession(sessionName, name, cmdStr, cwd string, port 
 func (sup *Supervisor) readOption(sessionName, key string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxShowOptionArgs(sessionName, key)...)
+	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxShowOptionArgs(sup.socket, sessionName, key)...)
 	if err != nil || exit != 0 {
 		return ""
 	}
@@ -257,7 +266,7 @@ func sessionIDFromName(sessionName string) (string, bool) {
 func (sup *Supervisor) Adopt() (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxListSessionsArgs()...)
+	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxListSessionsArgs(sup.socket)...)
 	if err != nil || exit != 0 {
 		return 0, nil
 	}
@@ -352,8 +361,9 @@ func (sup *Supervisor) freeMirrorPort(used map[int]bool) (int, error) {
 }
 
 // sweepStaleMirror terminates a ttyd left listening on a session's stamped port by
-// a previous server (crash, SIGKILL). Only a process named ttyd is touched; a
-// foreign listener is left alone and the session gets another port instead.
+// a previous server (crash, SIGKILL). Only a mirror of this instance's socket is
+// touched (isMirrorOf); another instance's ttyd or any other listener is left
+// alone and the session gets another port instead.
 func (sup *Supervisor) sweepStaleMirror(port int) {
 	if port <= 0 {
 		return
@@ -365,8 +375,8 @@ func (sup *Supervisor) sweepStaleMirror(port int) {
 		return
 	}
 	for _, pid := range strings.Fields(out) {
-		comm, _, _, err := sup.cmd.Run(ctx, "ps", psCommandNameArgs(pid)...)
-		if err != nil || !strings.HasSuffix(strings.TrimSpace(comm), "ttyd") {
+		command, _, _, err := sup.cmd.Run(ctx, "ps", psCommandArgs(pid)...)
+		if err != nil || !isMirrorOf(strings.TrimSpace(command), sup.socketPath) {
 			continue
 		}
 		sup.cmd.Run(ctx, "kill", killTermArgs(pid)...)
@@ -422,7 +432,7 @@ func (sup *Supervisor) readinessPollLoop(id, sessionName string, markers []strin
 		}
 
 		captureCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		capture, _, exit, _ := sup.cmd.Run(captureCtx, "tmux", tmuxCaptureVisibleArgs(sessionName)...)
+		capture, _, exit, _ := sup.cmd.Run(captureCtx, "tmux", tmuxCaptureVisibleArgs(sup.socket, sessionName)...)
 		cancel()
 		if exit != 0 {
 			continue
@@ -447,7 +457,7 @@ func (sup *Supervisor) readinessPollLoop(id, sessionName string, markers []strin
 func (sup *Supervisor) applyServerOptions() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, stderr, exit, err := sup.cmd.Run(ctx, "tmux", tmuxServerOptionsArgs()...); err != nil || exit != 0 {
+	if _, stderr, exit, err := sup.cmd.Run(ctx, "tmux", tmuxServerOptionsArgs(sup.socket)...); err != nil || exit != 0 {
 		log.Printf("tmux server options: exit=%d err=%v %s", exit, err, strings.TrimSpace(stderr))
 	}
 }
@@ -455,7 +465,7 @@ func (sup *Supervisor) applyServerOptions() {
 func (sup *Supervisor) killTmuxSession(sessionName string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	sup.cmd.Run(ctx, "tmux", tmuxKillSessionArgs(sessionName)...)
+	sup.cmd.Run(ctx, "tmux", tmuxKillSessionArgs(sup.socket, sessionName)...)
 }
 
 func (sup *Supervisor) Get(id string) (*Session, bool) {
@@ -473,7 +483,7 @@ func (sup *Supervisor) List() []statusView {
 	defer sup.mu.Unlock()
 	views := make([]statusView, 0, len(sup.sessions))
 	for _, s := range sup.sessions {
-		views = append(views, statusViewFromSession(s))
+		views = append(views, statusViewFromSession(s, sup.socket))
 	}
 	sortViewsByID(views)
 	return views
@@ -496,10 +506,10 @@ func (sup *Supervisor) SendKeys(id, text string, enter bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	if _, stderr, exit, err := sup.cmd.Run(ctx, "tmux", tmuxCancelModesArgs(sessionName)...); err != nil || exit != 0 {
+	if _, stderr, exit, err := sup.cmd.Run(ctx, "tmux", tmuxCancelModesArgs(sup.socket, sessionName)...); err != nil || exit != 0 {
 		log.Printf("cancel copy-mode on %s: exit=%d err=%v %s", sessionName, exit, err, strings.TrimSpace(stderr))
 	}
-	_, _, _, err := sup.cmd.Run(ctx, "tmux", tmuxSendKeysLiteralArgs(sessionName, text)...)
+	_, _, _, err := sup.cmd.Run(ctx, "tmux", tmuxSendKeysLiteralArgs(sup.socket, sessionName, text)...)
 	if err != nil {
 		return err
 	}
@@ -512,7 +522,7 @@ func (sup *Supervisor) SendKeys(id, text string, enter bool) error {
 		}
 		enterCtx, enterCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer enterCancel()
-		_, _, _, _ = sup.cmd.Run(enterCtx, "tmux", tmuxSendEnterArgs(sessionName)...)
+		_, _, _, _ = sup.cmd.Run(enterCtx, "tmux", tmuxSendEnterArgs(sup.socket, sessionName)...)
 	}
 	return nil
 }
@@ -532,7 +542,7 @@ func (sup *Supervisor) Capture(id string, lines int, history, ansi bool) (string
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxCapturePaneArgs(sessionName, history, ansi)...)
+	out, _, exit, err := sup.cmd.Run(ctx, "tmux", tmuxCapturePaneArgs(sup.socket, sessionName, history, ansi)...)
 	if err != nil {
 		return "", err
 	}
@@ -610,7 +620,7 @@ func (sup *Supervisor) promptLanded(sessionName, needle string) bool {
 			time.Sleep(sup.verifyPollDelay)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		capture, _, exit, _ := sup.cmd.Run(ctx, "tmux", tmuxCaptureVisibleArgs(sessionName)...)
+		capture, _, exit, _ := sup.cmd.Run(ctx, "tmux", tmuxCaptureVisibleArgs(sup.socket, sessionName)...)
 		cancel()
 		if exit == 0 && textLanded(capture, needle) {
 			return true
@@ -637,7 +647,7 @@ func (sup *Supervisor) Delete(id string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	sup.cmd.Run(ctx, "tmux", tmuxKillSessionArgs(sessionName)...)
+	sup.cmd.Run(ctx, "tmux", tmuxKillSessionArgs(sup.socket, sessionName)...)
 
 	sup.mu.Lock()
 	delete(sup.sessions, id)
@@ -670,7 +680,7 @@ func (sup *Supervisor) StatusSnapshot() []statusView {
 	defer sup.mu.Unlock()
 	views := make([]statusView, 0, len(sup.sessions))
 	for _, s := range sup.sessions {
-		views = append(views, statusViewFromSession(s))
+		views = append(views, statusViewFromSession(s, sup.socket))
 	}
 	sortViewsByID(views)
 	return views
@@ -743,7 +753,7 @@ func (sup *Supervisor) tickSession(s *Session) {
 
 	tmuxCtx, tmuxCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer tmuxCancel()
-	_, _, tmuxExit, _ := sup.cmd.Run(tmuxCtx, "tmux", tmuxHasSessionArgs(sessionName)...)
+	_, _, tmuxExit, _ := sup.cmd.Run(tmuxCtx, "tmux", tmuxHasSessionArgs(sup.socket, sessionName)...)
 	tmuxAlive := tmuxExit == 0
 
 	if !tmuxAlive {
@@ -801,7 +811,7 @@ func (sup *Supervisor) tickSession(s *Session) {
 		s2.NextRestart = now.Add(nextBackoff)
 		sup.mu.Unlock()
 
-		ttydArgs := ttydSpawnArgs(s.Port, sessionName, sup.writable)
+		ttydArgs := ttydSpawnArgs(sup.socketPath, s.Port, sessionName, sup.writable)
 		newProc, err := sup.cmd.Spawn("ttyd", ttydArgs...)
 		if err != nil {
 			sup.mu.Lock()
@@ -863,24 +873,67 @@ func (sup *Supervisor) portSet() map[int]bool {
 	return used
 }
 
-func (sup *Supervisor) runCleanup() {
-	sup.KillAll()
+// mirrorProc is one running ttyd mirror as ps shows it.
+type mirrorProc struct{ PID, Command string }
+
+// ownMirrors lists the ttyd mirrors attached to the tmux socket at socketPath and
+// nothing else: not another instance's, not a pre-instance `-L finally` mirror.
+func ownMirrors(cmd Commander, socketPath string) []mirrorProc {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, _, exit, err := cmd.Run(ctx, "ps", psAllArgs()...)
+	if err != nil || exit != 0 {
+		return nil
+	}
+	var mirrors []mirrorProc
+	for _, line := range strings.Split(out, "\n") {
+		pid, command, ok := strings.Cut(strings.TrimSpace(line), " ")
+		command = strings.TrimSpace(command)
+		if ok && isMirrorOf(command, socketPath) {
+			mirrors = append(mirrors, mirrorProc{PID: pid, Command: command})
+		}
+	}
+	return mirrors
 }
 
-func runCleanup(cmd Commander) {
+// runCleanup kills one instance: its tmux server (every session on socket) and
+// the given mirrors, one pid at a time. kill-server alone would leave the ttyd
+// HTTP servers holding their ports. Never a pattern kill: that hits every instance.
+func runCleanup(cmd Commander, socket string, mirrors []mirrorProc) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd.Run(ctx, "tmux", tmuxKillAllArgs()...)
-	cmd.Run(ctx, "pkill", orphanTtydKillArgs()...)
+	cmd.Run(ctx, "tmux", tmuxKillAllArgs(socket)...)
+	for _, m := range mirrors {
+		cmd.Run(ctx, "kill", killTermArgs(m.PID)...)
+	}
 }
 
-func tmuxKillAllArgs() []string {
-	return []string{"-L", "finally", "kill-server"}
+// runCleanupCommand is `finally cleanup --instance <n> [--apply]`: it prints what
+// cleaning up instance ic means (kill-server on its socket, one kill per mirror
+// attached to socketPath) and does it only when apply is set.
+func runCleanupCommand(cmd Commander, out io.Writer, ic instanceConfig, socketPath string, apply bool) error {
+	mirrors := ownMirrors(cmd, socketPath)
+	mode, verb := "mode: DRY-RUN (pass --apply to execute)", "would:"
+	if apply {
+		runCleanup(cmd, ic.Socket, mirrors)
+		mode, verb = "mode: APPLY", "did:"
+	}
+	var b strings.Builder
+	fmt.Fprintln(&b, mode)
+	fmt.Fprintf(&b, "%s tmux %s   (socket %s)\n", verb, strings.Join(tmuxKillAllArgs(ic.Socket), " "), socketPath)
+	for _, m := range mirrors {
+		fmt.Fprintf(&b, "%s kill %s   # %s\n", verb, strings.Join(killTermArgs(m.PID), " "), m.Command)
+	}
+	if len(mirrors) == 0 {
+		fmt.Fprintf(&b, "no ttyd mirror attached to %s\n", socketPath)
+	}
+	if apply {
+		fmt.Fprintf(&b, "finally cleanup complete: instance %s\n", ic.Name)
+	}
+	_, err := io.WriteString(out, b.String())
+	return err
 }
 
-// orphanTtydKillArgs targets ttyd processes that mirror the finally tmux socket.
-// kill-server removes the tmux sessions but leaves these ttyd HTTP servers holding
-// their ports; a pattern kill scoped to the finally socket frees them.
-func orphanTtydKillArgs() []string {
-	return []string{"-f", "ttyd.*-L *finally"}
+func tmuxKillAllArgs(socket string) []string {
+	return []string{"-L", socket, "kill-server"}
 }

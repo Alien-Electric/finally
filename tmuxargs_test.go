@@ -6,7 +6,7 @@ import (
 )
 
 func TestTmuxArgs_NamespaceExactTargets(t *testing.T) {
-	args := tmuxNewSessionArgs("finally-s1", "", nil)
+	args := tmuxNewSessionArgs("finally", "finally-s1", "", nil)
 	if len(args) < 6 {
 		t.Fatalf("expected at least 6 args, got %d: %v", len(args), args)
 	}
@@ -22,7 +22,7 @@ func TestTmuxArgs_NamespaceExactTargets(t *testing.T) {
 }
 
 func TestTmuxArgs_NewSessionEnvAndCwd(t *testing.T) {
-	args := tmuxNewSessionArgs("finally-s1", "/tmp", []string{"FOO=bar", "BAZ=qux"})
+	args := tmuxNewSessionArgs("finally", "finally-s1", "/tmp", []string{"FOO=bar", "BAZ=qux"})
 	found := 0
 	for _, a := range args {
 		if a == "-e" {
@@ -45,7 +45,7 @@ func TestTmuxArgs_NewSessionEnvAndCwd(t *testing.T) {
 }
 
 func TestTmuxArgs_SendKeysLiteral(t *testing.T) {
-	args := tmuxSendKeysLiteralArgs("finally-s1", "claude")
+	args := tmuxSendKeysLiteralArgs("finally", "finally-s1", "claude")
 	hasTarget := false
 	hasLiteral := false
 	for _, a := range args {
@@ -62,7 +62,7 @@ func TestTmuxArgs_SendKeysLiteral(t *testing.T) {
 }
 
 func TestTmuxArgs_SendEnter(t *testing.T) {
-	args := tmuxSendEnterArgs("finally-s1")
+	args := tmuxSendEnterArgs("finally", "finally-s1")
 	if len(args) < 4 {
 		t.Fatalf("expected at least 4 args, got %d: %v", len(args), args)
 	}
@@ -72,7 +72,7 @@ func TestTmuxArgs_SendEnter(t *testing.T) {
 }
 
 func TestTmuxArgs_CaptureVisible(t *testing.T) {
-	args := tmuxCaptureVisibleArgs("finally-s1")
+	args := tmuxCaptureVisibleArgs("finally", "finally-s1")
 	for _, a := range args {
 		if a == "-S" {
 			t.Errorf("readiness capture must not request scrollback (-S); alt-screen TUIs have none: %v", args)
@@ -84,8 +84,8 @@ func TestTmuxArgs_CaptureVisible(t *testing.T) {
 }
 
 func TestTmuxArgs_CapturePaneVisible(t *testing.T) {
-	args := tmuxCapturePaneArgs("finally-s1", false, false)
-	if args[0] != "-L" || args[1] != tmuxSocket {
+	args := tmuxCapturePaneArgs("finally", "finally-s1", false, false)
+	if args[0] != "-L" || args[1] != "finally" {
 		t.Errorf("missing -L finally namespace: %v", args)
 	}
 	if !hasArg(args, "capture-pane") || !hasArg(args, "-p") {
@@ -100,7 +100,7 @@ func TestTmuxArgs_CapturePaneVisible(t *testing.T) {
 }
 
 func TestTmuxArgs_CapturePaneHistory(t *testing.T) {
-	args := tmuxCapturePaneArgs("finally-s1", true, false)
+	args := tmuxCapturePaneArgs("finally", "finally-s1", true, false)
 	if !hasArgSequence(args, "-S", "-") {
 		t.Errorf("history capture must request full scrollback (-S -): %v", args)
 	}
@@ -110,7 +110,7 @@ func TestTmuxArgs_CapturePaneHistory(t *testing.T) {
 }
 
 func TestTmuxArgs_HasSession(t *testing.T) {
-	args := tmuxHasSessionArgs("finally-s1")
+	args := tmuxHasSessionArgs("finally", "finally-s1")
 	hasTarget := false
 	for _, a := range args {
 		if a == "=finally-s1" {
@@ -123,7 +123,7 @@ func TestTmuxArgs_HasSession(t *testing.T) {
 }
 
 func TestTmuxArgs_KillSessionExact(t *testing.T) {
-	args := tmuxKillSessionArgs("finally-s1")
+	args := tmuxKillSessionArgs("finally", "finally-s1")
 	hasTarget := false
 	for _, a := range args {
 		if a == "=finally-s1" {
@@ -136,7 +136,7 @@ func TestTmuxArgs_KillSessionExact(t *testing.T) {
 }
 
 func TestTtydArgs_LocalhostBind(t *testing.T) {
-	args := ttydSpawnArgs(7681, "finally-s1", false)
+	args := ttydSpawnArgs("/tmp/tmux-501/finally", 7681, "finally-s1", false)
 	hasIP := false
 	for _, a := range args {
 		if a == "127.0.0.1" {
@@ -149,7 +149,7 @@ func TestTtydArgs_LocalhostBind(t *testing.T) {
 }
 
 func TestTtydArgs_ReadOnly(t *testing.T) {
-	args := ttydSpawnArgs(7681, "finally-s1", false)
+	args := ttydSpawnArgs("/tmp/tmux-501/finally", 7681, "finally-s1", false)
 	if hasArg(args, "-W") {
 		t.Errorf("did not expect ttyd -W write mode in observer args: %v", args)
 	}
@@ -159,7 +159,7 @@ func TestTtydArgs_ReadOnly(t *testing.T) {
 }
 
 func TestTtydArgs_Writable(t *testing.T) {
-	args := ttydSpawnArgs(7681, "finally-s1", true)
+	args := ttydSpawnArgs("/tmp/tmux-501/finally", 7681, "finally-s1", true)
 	if !hasArg(args, "-W") {
 		t.Errorf("writable mode must pass ttyd -W: %v", args)
 	}
@@ -172,7 +172,7 @@ func TestTtydArgs_Writable(t *testing.T) {
 }
 
 func TestTtydArgs_AttachExactTarget(t *testing.T) {
-	args := ttydSpawnArgs(7681, "finally-s1", false)
+	args := ttydSpawnArgs("/tmp/tmux-501/finally", 7681, "finally-s1", false)
 	if !hasArg(args, "=finally-s1") {
 		t.Errorf("expected =finally-s1 attach target: %v", args)
 	}
@@ -203,7 +203,7 @@ func hasArgSequence(args []string, first, second string) bool {
 }
 
 func TestTmuxServerOptionsArgs_MouseAndHistoryInOneCall(t *testing.T) {
-	got := strings.Join(tmuxServerOptionsArgs(), " ")
+	got := strings.Join(tmuxServerOptionsArgs("finally"), " ")
 	want := "-L finally start-server ; set-option -g history-limit 10000 ; set-option -g mouse on"
 	if got != want {
 		t.Errorf("got %q want %q", got, want)
@@ -211,7 +211,7 @@ func TestTmuxServerOptionsArgs_MouseAndHistoryInOneCall(t *testing.T) {
 }
 
 func TestTmuxCancelModesArgs_QuitsCopyModeOnExactPane(t *testing.T) {
-	got := strings.Join(tmuxCancelModesArgs("finally-s1"), " ")
+	got := strings.Join(tmuxCancelModesArgs("finally", "finally-s1"), " ")
 	want := "-L finally copy-mode -q -t =finally-s1:0.0"
 	if got != want {
 		t.Errorf("got %q want %q", got, want)
@@ -220,7 +220,7 @@ func TestTmuxCancelModesArgs_QuitsCopyModeOnExactPane(t *testing.T) {
 
 func TestTtydArgs_MacOptionDragForcesNativeSelection(t *testing.T) {
 	for _, writable := range []bool{false, true} {
-		args := ttydSpawnArgs(7681, "finally-s1", writable)
+		args := ttydSpawnArgs("/tmp/tmux-501/finally", 7681, "finally-s1", writable)
 		if !hasArgSequence(args, "-t", "macOptionClickForcesSelection=true") {
 			t.Errorf("writable=%v: expected macOptionClickForcesSelection option: %v", writable, args)
 		}
@@ -230,14 +230,14 @@ func TestTtydArgs_MacOptionDragForcesNativeSelection(t *testing.T) {
 // `finally capture --ansi` keeps the pane's SGR attributes (tmux -e) so a reader can tell dim
 // suggestion text in an agent's input box from text the human typed.
 func TestTmuxArgs_CapturePaneAnsi(t *testing.T) {
-	args := tmuxCapturePaneArgs("finally-s1", false, true)
+	args := tmuxCapturePaneArgs("finally", "finally-s1", false, true)
 	if !hasArg(args, "-e") {
 		t.Errorf("ansi capture must pass -e: %v", args)
 	}
 	if args[len(args)-1] != tmuxPaneTarget("finally-s1") {
 		t.Errorf("expected pane target last, got %s", args[len(args)-1])
 	}
-	plain := tmuxCapturePaneArgs("finally-s1", false, false)
+	plain := tmuxCapturePaneArgs("finally", "finally-s1", false, false)
 	if hasArg(plain, "-e") {
 		t.Errorf("default capture must stay plain text: %v", plain)
 	}

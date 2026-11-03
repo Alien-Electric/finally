@@ -20,6 +20,7 @@ type FakeCommander struct {
 	LookPaths  map[string]string
 	Ports      map[int]bool
 	Spawned    []*FakeProc
+	SpawnCalls []RunCall
 	SpawnErr   error
 	CaptureSeq []string
 	captureIdx int
@@ -71,6 +72,7 @@ func (p *FakeProc) Terminate(grace time.Duration) error {
 func (fc *FakeCommander) Spawn(name string, args ...string) (Proc, error) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
+	fc.SpawnCalls = append(fc.SpawnCalls, RunCall{Name: name, Args: args})
 	if fc.SpawnErr != nil {
 		return nil, fc.SpawnErr
 	}

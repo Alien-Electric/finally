@@ -16,8 +16,12 @@ install: build
 test:
 	go test ./... -v -count=1 -race -timeout 120s
 
+# Real tmux + ttyd on a scratch TMUX_TMPDIR, so the suite's kill-server and
+# cleanup never reach the live finally sockets in /tmp/tmux-<uid>.
 test-integration:
-	go test ./... -v -count=1 -race -tags=integration -run 'TestIntegration_|CommanderContract' -timeout 180s
+	@dir=$$(mktemp -d /tmp/finally-itest.XXXXXX) && \
+	echo "TMUX_TMPDIR=$$dir" && \
+	TMUX_TMPDIR=$$dir go test ./... -v -count=1 -race -tags=integration -run 'TestIntegration_|CommanderContract' -timeout 180s
 
 all: clean
 	@mkdir -p dist

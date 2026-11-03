@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -55,6 +56,67 @@ func resolveMode(check, cleanup bool, args []string) string {
 	return "usage"
 }
 
+// requireInstance refuses the two killing modes unless --instance was given: a
+// bare `finally cleanup` or `server --cleanup-stale` would hit the legacy socket.
+func requireInstance(mode string, cleanupStale, given bool) error {
+	if given {
+		return nil
+	}
+	switch {
+	case mode == "cleanup":
+		return fmt.Errorf("finally cleanup needs --instance <name> (default is the legacy socket)")
+	case mode == "serve" && cleanupStale:
+		return fmt.Errorf("finally server --cleanup-stale needs --instance <name> (default is the legacy socket)")
+	}
+	return nil
+}
+
+// serverInstance resolves the instance (no --instance = `default`; an explicit
+// `--instance ""` is invalid, never `default`) and lets each port flag the user
+// actually gave override its derived value.
+func serverInstance(name string, changed func(string) bool, port, base, count int) (instanceConfig, error) {
+	if name == "" && !changed("instance") {
+		name = "default"
+	}
+	ic, err := resolveInstance(name)
+	if err != nil {
+		return instanceConfig{}, err
+	}
+	if changed("port") {
+		ic.Port = port
+	}
+	if changed("port-base") {
+		ic.PortBase = base
+	}
+	if changed("port-count") {
+		ic.PortCount = count
+	}
+	return ic, nil
+}
+
+// listenThenAdopt binds addr before touching tmux or ttyd: a server that cannot
+// listen (the port belongs to a live server) adopts nothing, kills nothing and
+// spawns no mirror. Once bound it either cleans up its own instance
+// (--cleanup-stale) or adopts the sessions on its socket, returning how many.
+func listenThenAdopt(sup *Supervisor, addr string, cleanupStale bool) (net.Listener, int, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, 0, err
+	}
+	if cleanupStale {
+		runCleanup(sup.cmd, sup.socket, ownMirrors(sup.cmd, sup.socketPath))
+		return ln, 0, nil
+	}
+	n, _ := sup.Adopt()
+	return ln, n, nil
+}
+
+// exitWith ends a server-side refusal: the message on stderr, exit 1.
+func exitWith(err error) {
+	fmt.Fprintln(os.Stderr, err)
+	os.Exit(1)
+}
+
 func main() {
 	// Client subcommands own their flags (--name/--new/--content); route them
 	// before the server flag set so those flags don't collide.
@@ -75,6 +137,9 @@ func main() {
 		case "stop":
 			runStopCommand(rest[1:])
 			return
+		case "stop-server":
+			runStopServerCommand(rest[1:])
+			return
 		}
 	}
 
@@ -90,7 +155,9 @@ func main() {
 	killOnExit := flag.BoolP("kill-on-exit", "x", false, "Kill tmux sessions (agents) when the server exits. Default: they survive for the next server to adopt")
 	jsonOutput := flag.BoolP("json", "j", false, "Output check as JSON")
 	checkCmd := flag.BoolP("check", "k", false, "Run health check and exit")
-	cleanupCmd := flag.BoolP("cleanup", "K", false, "Kill all finally-namespaced tmux sessions and exit")
+	cleanupCmd := flag.BoolP("cleanup", "K", false, "Kill one instance's tmux sessions and mirrors and exit (needs --instance; dry-run unless --apply)")
+	instanceName := flag.String("instance", "", "finally instance: tmux socket finally-<name> and derived ports (no flag = default: socket finally, port 8088)")
+	apply := flag.Bool("apply", false, "cleanup: act; without it cleanup only prints what it would do")
 	help := flag.BoolP("help", "h", false, "Show usage and exit")
 
 	flag.Parse()
@@ -102,40 +169,58 @@ func main() {
 
 	cmd := &RealCommander{}
 
-	switch resolveMode(*checkCmd, *cleanupCmd, flag.Args()) {
+	mode := resolveMode(*checkCmd, *cleanupCmd, flag.Args())
+	switch mode {
 	case "usage":
 		fmt.Fprint(os.Stdout, helpText())
 		return
 	case "check":
 		runCheck(cmd, os.Stdout, *jsonOutput)
 		return
-	case "cleanup":
-		runCleanup(cmd)
-		fmt.Fprintln(os.Stdout, "finally cleanup complete")
+	}
+
+	if err := requireInstance(mode, *cleanupStale, flag.CommandLine.Changed("instance")); err != nil {
+		exitWith(err)
+	}
+	ic, err := serverInstance(*instanceName, flag.CommandLine.Changed, *port, *portBase, *portCount)
+	if err != nil {
+		exitWith(err)
+	}
+	socketPath := tmuxSocketPath(os.Getenv("TMUX_TMPDIR"), os.Getuid(), ic.Socket)
+
+	if mode == "cleanup" {
+		if err := runCleanupCommand(cmd, os.Stdout, ic, socketPath, *apply); err != nil {
+			exitWith(err)
+		}
 		return
 	}
 
-	sup := NewSupervisor(cmd, *portBase, *portCount, *healthInterval, *readinessTimeout, 300*time.Millisecond, *token)
+	sup := NewSupervisor(cmd, ic.PortBase, ic.PortCount, *healthInterval, *readinessTimeout, 300*time.Millisecond, *token)
 	sup.writable = resolveWritable(*interactive, *readOnly)
 	sup.deadReapAfter = 3 * time.Second
 	sup.bootID = randSuffix(8)
+	sup.instance, sup.socket, sup.socketPath = ic.Name, ic.Socket, socketPath
 
-	if *cleanupStale {
-		runCleanup(cmd)
-	} else if n, _ := sup.Adopt(); n > 0 {
+	// SIGHUP (terminal closed) takes the same path as SIGTERM/SIGINT: stop serving,
+	// drop the mirrors, leave the agents running for the next server to adopt.
+	// POST /shutdown takes it too, through sup.stop.
+	sigCtx, sigCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer sigCancel()
+	sup.stop = sigCancel
+
+	addr := fmt.Sprintf("127.0.0.1:%d", ic.Port)
+	ln, n, err := listenThenAdopt(sup, addr, *cleanupStale)
+	if err != nil {
+		exitWith(fmt.Errorf("finally instance %s cannot listen on %s: %v; nothing adopted, nothing spawned", ic.Name, addr, err))
+	}
+	if n > 0 {
 		fmt.Fprintf(os.Stdout, "adopted %d running session(s) from tmux\n", n)
 	}
 
 	mux := newMux(sup)
-	addr := fmt.Sprintf("127.0.0.1:%d", *port)
 	srv := &http.Server{Addr: addr, Handler: mux}
 
-	// SIGHUP (terminal closed) takes the same path as SIGTERM/SIGINT: stop serving,
-	// drop the mirrors, leave the agents running for the next server to adopt.
-	sigCtx, sigCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer sigCancel()
-
-	// ListenAndServe returns as soon as Shutdown starts, so main must wait for the
+	// Serve returns as soon as Shutdown starts, so main must wait for the
 	// teardown to finish or the process exits with mirrors still running.
 	teardownDone := make(chan struct{})
 	go func() {
@@ -156,8 +241,8 @@ func main() {
 	// sessions. Without this the binary never actually supervises (the tool's job).
 	go sup.Run(sigCtx, *healthInterval)
 
-	fmt.Fprintf(os.Stdout, "finally serving on http://%s\n", addr)
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+	fmt.Fprintf(os.Stdout, "finally instance %s serving on http://%s (tmux socket %s)\n", ic.Name, addr, socketPath)
+	if err := srv.Serve(ln); err != http.ErrServerClosed {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 		os.Exit(1)
 	}

@@ -806,3 +806,47 @@ func TestSendKeys_CancelsCopyModeBeforeTyping(t *testing.T) {
 		t.Errorf("copy-mode -q (idx %d) must run before the literal send-keys (idx %d)", cancel, typed)
 	}
 }
+
+// A named instance runs every tmux command on its own socket: Create, SendKeys,
+// Capture, Tick, Adopt and Delete never touch the legacy `finally` socket.
+func TestSupervisor_NamedInstanceUsesItsSocketEverywhere(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	sup.socket = "finally-a"
+	fc.RunResults["tmux -L finally-a list-sessions -F #{session_name}"] = RunCallResult{Stdout: "finally-s5\n"}
+
+	s, err := sup.Create("x", "echo hi", "", nil, "")
+	if err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if err := sup.SendKeys(s.ID, "hi", true); err != nil {
+		t.Fatalf("sendkeys failed: %v", err)
+	}
+	if _, err := sup.Capture(s.ID, 0, false, false); err != nil {
+		t.Fatalf("capture failed: %v", err)
+	}
+	sup.Tick()
+	if n, _ := sup.Adopt(); n != 1 {
+		t.Errorf("expected finally-s5 adopted from socket finally-a, got %d", n)
+	}
+	views := sup.List()
+	if len(views) == 0 || views[0].TmuxSocket != "finally-a" {
+		t.Errorf("status view must name socket finally-a: %+v", views)
+	}
+	if err := sup.Delete(s.ID); err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
+
+	tmuxCalls := 0
+	for _, c := range fc.RunCalls {
+		if c.Name != "tmux" {
+			continue
+		}
+		tmuxCalls++
+		if len(c.Args) < 2 || c.Args[0] != "-L" || c.Args[1] != "finally-a" {
+			t.Errorf("tmux call off the instance socket: %v", c.Args)
+		}
+	}
+	if tmuxCalls == 0 {
+		t.Fatal("expected tmux calls")
+	}
+}

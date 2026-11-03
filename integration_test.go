@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -29,6 +30,12 @@ func requireBins(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
+	// kill-server below and every test's tmux run on TMUX_TMPDIR: refuse before any
+	// tmux call unless it is a scratch dir, or they hit the live finally sockets.
+	if err := scratchTmuxDir(os.Getenv("TMUX_TMPDIR")); err != nil {
+		fmt.Fprintf(os.Stderr, "FATAL: %v\n", err)
+		os.Exit(1)
+	}
 	requireBins(nil)
 	_ = exec.Command("tmux", "-L", "finally", "kill-server").Run()
 	code := m.Run()
@@ -124,7 +131,7 @@ func TestIntegration_RunBoundedOnLingeringGrandchild(t *testing.T) {
 func TestIntegration_CleanupSweepsOrphanTtyd(t *testing.T) {
 	rc := &RealCommander{}
 	port := integrationFreePort(t, rc)
-	proc, err := rc.Spawn("ttyd", ttydSpawnArgs(port, "orphan-sweep-test", false)...)
+	proc, err := rc.Spawn("ttyd", ttydSpawnArgs(tmuxSocketPath(os.Getenv("TMUX_TMPDIR"), os.Getuid(), "finally"), port, "orphan-sweep-test", false)...)
 	if err != nil {
 		t.Fatalf("spawn orphan ttyd: %v", err)
 	}
@@ -141,7 +148,7 @@ func TestIntegration_CleanupSweepsOrphanTtyd(t *testing.T) {
 		t.Fatalf("orphan ttyd never served on %d", port)
 	}
 
-	runCleanup(rc)
+	runCleanup(rc, "finally", ownMirrors(rc, tmuxSocketPath(os.Getenv("TMUX_TMPDIR"), os.Getuid(), "finally")))
 
 	freed := false
 	for i := 0; i < 30; i++ {
@@ -162,17 +169,17 @@ func TestIntegration_EnvViaNewSessionE(t *testing.T) {
 	sessionName := "finally-env-" + strconv.Itoa(os.Getpid())
 	outFile := "/tmp/finally-env-" + strconv.Itoa(os.Getpid()) + ".txt"
 	defer os.Remove(outFile)
-	defer rc.Run(context.Background(), "tmux", tmuxKillSessionArgs(sessionName)...)
+	defer rc.Run(context.Background(), "tmux", tmuxKillSessionArgs("finally", sessionName)...)
 
-	_, _, exit, err := rc.Run(context.Background(), "tmux", tmuxNewSessionArgs(sessionName, "", []string{"FINALLY_TEST_VALUE=ok"})...)
+	_, _, exit, err := rc.Run(context.Background(), "tmux", tmuxNewSessionArgs("finally", sessionName, "", []string{"FINALLY_TEST_VALUE=ok"})...)
 	if err != nil || exit != 0 {
 		t.Fatalf("new-session failed: exit=%d err=%v", exit, err)
 	}
-	_, _, exit, err = rc.Run(context.Background(), "tmux", tmuxSendKeysLiteralArgs(sessionName, "printf \"$FINALLY_TEST_VALUE\" > "+outFile)...)
+	_, _, exit, err = rc.Run(context.Background(), "tmux", tmuxSendKeysLiteralArgs("finally", sessionName, "printf \"$FINALLY_TEST_VALUE\" > "+outFile)...)
 	if err != nil || exit != 0 {
 		t.Fatalf("send env command failed: exit=%d err=%v", exit, err)
 	}
-	_, _, exit, err = rc.Run(context.Background(), "tmux", tmuxSendEnterArgs(sessionName)...)
+	_, _, exit, err = rc.Run(context.Background(), "tmux", tmuxSendEnterArgs("finally", sessionName)...)
 	if err != nil || exit != 0 {
 		t.Fatalf("send enter failed: exit=%d err=%v", exit, err)
 	}
@@ -192,17 +199,17 @@ func TestIntegration_SendKeysLiteral(t *testing.T) {
 	sessionName := "finally-literal-" + strconv.Itoa(os.Getpid())
 	outFile := "/tmp/finally-literal-" + strconv.Itoa(os.Getpid()) + ".txt"
 	defer os.Remove(outFile)
-	defer rc.Run(context.Background(), "tmux", tmuxKillSessionArgs(sessionName)...)
+	defer rc.Run(context.Background(), "tmux", tmuxKillSessionArgs("finally", sessionName)...)
 
-	_, _, exit, err := rc.Run(context.Background(), "tmux", tmuxNewSessionArgs(sessionName, "", nil)...)
+	_, _, exit, err := rc.Run(context.Background(), "tmux", tmuxNewSessionArgs("finally", sessionName, "", nil)...)
 	if err != nil || exit != 0 {
 		t.Fatalf("new-session failed: exit=%d err=%v", exit, err)
 	}
-	_, _, exit, err = rc.Run(context.Background(), "tmux", tmuxSendKeysLiteralArgs(sessionName, "printf 'C-c' > "+outFile)...)
+	_, _, exit, err = rc.Run(context.Background(), "tmux", tmuxSendKeysLiteralArgs("finally", sessionName, "printf 'C-c' > "+outFile)...)
 	if err != nil || exit != 0 {
 		t.Fatalf("send literal failed: exit=%d err=%v", exit, err)
 	}
-	_, _, exit, err = rc.Run(context.Background(), "tmux", tmuxSendEnterArgs(sessionName)...)
+	_, _, exit, err = rc.Run(context.Background(), "tmux", tmuxSendEnterArgs("finally", sessionName)...)
 	if err != nil || exit != 0 {
 		t.Fatalf("send enter failed: exit=%d err=%v", exit, err)
 	}
@@ -221,16 +228,16 @@ func TestIntegration_ExactTargetsS1S10(t *testing.T) {
 	rc := &RealCommander{}
 	s1 := "finally-s1"
 	s10 := "finally-s10"
-	defer rc.Run(context.Background(), "tmux", tmuxKillSessionArgs(s1)...)
-	defer rc.Run(context.Background(), "tmux", tmuxKillSessionArgs(s10)...)
-	rc.Run(context.Background(), "tmux", tmuxNewSessionArgs(s1, "", nil)...)
-	rc.Run(context.Background(), "tmux", tmuxNewSessionArgs(s10, "", nil)...)
+	defer rc.Run(context.Background(), "tmux", tmuxKillSessionArgs("finally", s1)...)
+	defer rc.Run(context.Background(), "tmux", tmuxKillSessionArgs("finally", s10)...)
+	rc.Run(context.Background(), "tmux", tmuxNewSessionArgs("finally", s1, "", nil)...)
+	rc.Run(context.Background(), "tmux", tmuxNewSessionArgs("finally", s10, "", nil)...)
 
-	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxKillSessionArgs(s1)...)
+	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxKillSessionArgs("finally", s1)...)
 	if exit != 0 {
 		t.Fatalf("expected exact kill of s1 to succeed")
 	}
-	_, _, exit, _ = rc.Run(context.Background(), "tmux", tmuxHasSessionArgs(s10)...)
+	_, _, exit, _ = rc.Run(context.Background(), "tmux", tmuxHasSessionArgs("finally", s10)...)
 	if exit != 0 {
 		t.Fatalf("expected exact target s10 to survive s1 kill")
 	}
@@ -239,7 +246,7 @@ func TestIntegration_ExactTargetsS1S10(t *testing.T) {
 func TestIntegration_TtydBindReadOnlyAndServing(t *testing.T) {
 	rc := &RealCommander{}
 	port := integrationFreePort(t, rc)
-	p, err := rc.Spawn("ttyd", ttydSpawnArgs(port, "missing-session", false)...)
+	p, err := rc.Spawn("ttyd", ttydSpawnArgs(tmuxSocketPath(os.Getenv("TMUX_TMPDIR"), os.Getuid(), "finally"), port, "missing-session", false)...)
 	if err != nil {
 		t.Fatalf("spawn ttyd: %v", err)
 	}
@@ -333,7 +340,7 @@ func TestIntegration_TmuxDeath_MarksDeadNoRelaunch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create failed: %v", err)
 	}
-	rc.Run(context.Background(), "tmux", tmuxKillSessionArgs(tmuxSessionName(s.ID))...)
+	rc.Run(context.Background(), "tmux", tmuxKillSessionArgs("finally", tmuxSessionName(s.ID))...)
 	sup.Tick()
 	updated, ok := sup.Get(s.ID)
 	if !ok || updated.Status != StatusDead {
@@ -350,7 +357,7 @@ func TestIntegration_GracefulShutdownCleansTracked(t *testing.T) {
 		t.Fatalf("create failed: %v", err)
 	}
 	sup.KillAll()
-	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxHasSessionArgs(tmuxSessionName(s.ID))...)
+	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxHasSessionArgs("finally", tmuxSessionName(s.ID))...)
 	if exit == 0 {
 		t.Fatalf("expected tmux session to be gone after KillAll")
 	}
@@ -359,9 +366,9 @@ func TestIntegration_GracefulShutdownCleansTracked(t *testing.T) {
 func TestIntegration_CleanupRemovesFinallyNamespaceOnly(t *testing.T) {
 	rc := &RealCommander{}
 	sessionName := "finally-cleanup-" + strconv.Itoa(os.Getpid())
-	rc.Run(context.Background(), "tmux", tmuxNewSessionArgs(sessionName, "", nil)...)
-	runCleanup(rc)
-	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxHasSessionArgs(sessionName)...)
+	rc.Run(context.Background(), "tmux", tmuxNewSessionArgs("finally", sessionName, "", nil)...)
+	runCleanup(rc, "finally", ownMirrors(rc, tmuxSocketPath(os.Getenv("TMUX_TMPDIR"), os.Getuid(), "finally")))
+	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxHasSessionArgs("finally", sessionName)...)
 	if exit == 0 {
 		t.Fatalf("expected cleanup to remove finally namespace")
 	}
@@ -391,7 +398,7 @@ func TestIntegration_AdoptAfterServerRestart(t *testing.T) {
 	if !ok || adopted.Name != "sh" || adopted.Cmd != "echo adopt-me" || adopted.Port != port {
 		t.Fatalf("adopted session mismatch: %+v", adopted)
 	}
-	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxHasSessionArgs(tmuxSessionName(s.ID))...)
+	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxHasSessionArgs("finally", tmuxSessionName(s.ID))...)
 	if exit != 0 {
 		t.Fatal("tmux session must survive the server handover")
 	}
@@ -409,7 +416,7 @@ func TestIntegration_DetachLeavesTmuxAlive(t *testing.T) {
 		t.Fatalf("create failed: %v", err)
 	}
 	sup.Detach()
-	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxHasSessionArgs(tmuxSessionName(s.ID))...)
+	_, _, exit, _ := rc.Run(context.Background(), "tmux", tmuxHasSessionArgs("finally", tmuxSessionName(s.ID))...)
 	if exit != 0 {
 		t.Fatal("detach must leave the tmux session running")
 	}
@@ -417,4 +424,116 @@ func TestIntegration_DetachLeavesTmuxAlive(t *testing.T) {
 		t.Fatal("detach must stop the ttyd mirror")
 	}
 	sup.KillAll()
+}
+
+// instanceSupervisor is a supervisor serving instance name on its own socket under
+// the scratch TMUX_TMPDIR, with one mirror port.
+func instanceSupervisor(t *testing.T, rc *RealCommander, name string, port int) (*Supervisor, instanceConfig, string) {
+	t.Helper()
+	ic, err := resolveInstance(name)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", name, err)
+	}
+	path := tmuxSocketPath(os.Getenv("TMUX_TMPDIR"), os.Getuid(), ic.Socket)
+	sup := NewSupervisor(rc, port, 1, 1*time.Second, 0, 0, "")
+	sup.instance, sup.socket, sup.socketPath = ic.Name, ic.Socket, path
+	return sup, ic, path
+}
+
+// eventually polls cond for up to 3 s.
+func eventually(cond func() bool) bool {
+	for i := 0; i < 30; i++ {
+		if cond() {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false
+}
+
+// Two instances each hold a session named finally-s1. Cleaning up one kills its
+// session and its mirror only; the other keeps both and is adopted after a handover.
+func TestIntegration_TwoInstancesIsolated(t *testing.T) {
+	rc := &RealCommander{}
+	ctx := context.Background()
+	hasSession := func(path, session string) bool {
+		_, _, exit, _ := rc.Run(ctx, "tmux", "-S", path, "has-session", "-t", "="+session)
+		return exit == 0
+	}
+	// Teardown by process handle too: if a broken build makes ps miss a mirror,
+	// runCleanup would leave it serving.
+	var sups []*Supervisor
+	defer func() {
+		for _, s := range sups {
+			s.mu.Lock()
+			var live []Proc
+			for _, x := range s.sessions {
+				if x.ttyd != nil && x.ttyd.Alive() {
+					live = append(live, x.ttyd)
+				}
+			}
+			s.mu.Unlock()
+			for _, p := range live {
+				p.Terminate(time.Second)
+			}
+		}
+	}()
+
+	portA := integrationFreePort(t, rc)
+	a, icA, pathA := instanceSupervisor(t, rc, "itest-a", portA)
+	sups = append(sups, a)
+	defer func() { runCleanup(rc, icA.Socket, ownMirrors(rc, pathA)) }()
+	sA, err := a.Create("sh", "echo instance-a", "", nil, "")
+	if err != nil {
+		t.Fatalf("create on A: %v", err)
+	}
+	portB := integrationFreePort(t, rc)
+	b, icB, pathB := instanceSupervisor(t, rc, "itest-b", portB)
+	sups = append(sups, b)
+	defer func() { runCleanup(rc, icB.Socket, ownMirrors(rc, pathB)) }()
+	sB, err := b.Create("sh", "echo instance-b", "", nil, "")
+	if err != nil {
+		t.Fatalf("create on B: %v", err)
+	}
+	if icA.Socket != "finally-itest-a" || icB.Socket != "finally-itest-b" {
+		t.Fatalf("sockets: A=%s B=%s", icA.Socket, icB.Socket)
+	}
+	if tmuxSessionName(sA.ID) != "finally-s1" || tmuxSessionName(sB.ID) != "finally-s1" {
+		t.Fatalf("both instances must hold finally-s1, got A=%s B=%s", sA.ID, sB.ID)
+	}
+
+	if !hasSession(pathA, "finally-s1") {
+		t.Fatalf("tmux -S %s has-session -t =finally-s1 must succeed", pathA)
+	}
+	mirrors := ownMirrors(rc, pathA)
+	if len(mirrors) != 1 || mirrors[0].PID != strconv.Itoa(sA.ttyd.Pid()) {
+		t.Fatalf("ownMirrors(A) must be exactly A's ttyd pid %d, got %+v", sA.ttyd.Pid(), mirrors)
+	}
+
+	if err := runCleanupCommand(rc, io.Discard, icA, pathA, true); err != nil {
+		t.Fatalf("cleanup A: %v", err)
+	}
+	if !eventually(func() bool { return !hasSession(pathA, "finally-s1") }) {
+		t.Error("cleanup of A must kill A's session")
+	}
+	if !eventually(func() bool { return !rc.DialPort(ctx, portA, 100*time.Millisecond) }) {
+		t.Errorf("cleanup of A must kill A's mirror on %d", portA)
+	}
+	if !hasSession(pathB, "finally-s1") {
+		t.Fatal("cleanup of A must leave B's finally-s1 alive")
+	}
+	if !rc.DialPort(ctx, portB, 500*time.Millisecond) {
+		t.Fatalf("cleanup of A must leave B's mirror serving on %d", portB)
+	}
+
+	b.Detach()
+	b2, _, _ := instanceSupervisor(t, rc, "itest-b", portB)
+	sups = append(sups, b2)
+	n, err := b2.Adopt()
+	if err != nil || n != 1 {
+		t.Fatalf("a fresh supervisor on B's socket must adopt exactly 1, got n=%d err=%v", n, err)
+	}
+	if !hasSession(pathB, "finally-s1") {
+		t.Fatal("B's session must survive the handover")
+	}
 }

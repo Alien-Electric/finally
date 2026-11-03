@@ -112,7 +112,7 @@ type statusView struct {
 	TmuxSession   string    `json:"tmux_session"`
 }
 
-func statusViewFromSession(s *Session) statusView {
+func statusViewFromSession(s *Session, socket string) statusView {
 	v := statusView{
 		ID:          s.ID,
 		Name:        s.Name,
@@ -125,7 +125,7 @@ func statusViewFromSession(s *Session) statusView {
 		Readiness:   s.Readiness,
 		Restarts:    s.Restarts,
 		LastError:   s.LastError,
-		TmuxSocket:  tmuxSocket,
+		TmuxSocket:  socket,
 		TmuxSession: tmuxSessionName(s.ID),
 	}
 	if !s.LastRestart.IsZero() {

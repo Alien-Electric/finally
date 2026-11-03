@@ -82,7 +82,7 @@ func TestSessionStatusView_Shape(t *testing.T) {
 		Status: StatusReady, Readiness: ReadinessObserved, Restarts: 2,
 		CreatedAt: time.Now(),
 	}
-	sv := statusViewFromSession(s)
+	sv := statusViewFromSession(s, "finally")
 	data, err := json.Marshal(sv)
 	if err != nil {
 		t.Fatalf("failed to marshal statusView: %v", err)
@@ -106,7 +106,7 @@ func TestSessionStatusView_Shape(t *testing.T) {
 
 func TestSessionStatusView_LastRestartNull(t *testing.T) {
 	s := &Session{ID: "s1", Name: "test", Port: 7700, Status: StatusReady}
-	sv := statusViewFromSession(s)
+	sv := statusViewFromSession(s, "finally")
 	data, err := json.Marshal(sv)
 	if err != nil {
 		t.Fatalf("failed to marshal: %v", err)
@@ -118,7 +118,7 @@ func TestSessionStatusView_LastRestartNull(t *testing.T) {
 
 func TestSessionStatusView_NextRestartAtNull(t *testing.T) {
 	s := &Session{ID: "s1", Name: "test", Port: 7700, Status: StatusReady}
-	sv := statusViewFromSession(s)
+	sv := statusViewFromSession(s, "finally")
 	data, err := json.Marshal(sv)
 	if err != nil {
 		t.Fatalf("failed to marshal: %v", err)

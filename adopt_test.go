@@ -27,7 +27,7 @@ func runCallsWith(fc *FakeCommander, name string, parts ...string) []RunCall {
 }
 
 func TestTmuxSetOptionArgs_ExactTargetUserOption(t *testing.T) {
-	got := strings.Join(tmuxSetOptionArgs("finally-s3", "@finally_cmd", "grok"), " ")
+	got := strings.Join(tmuxSetOptionArgs("finally", "finally-s3", "@finally_cmd", "grok"), " ")
 	want := "-L finally set-option -t finally-s3 @finally_cmd grok"
 	if got != want {
 		t.Errorf("got %q want %q", got, want)
@@ -35,7 +35,7 @@ func TestTmuxSetOptionArgs_ExactTargetUserOption(t *testing.T) {
 }
 
 func TestTmuxShowOptionArgs_ValueOnly(t *testing.T) {
-	got := strings.Join(tmuxShowOptionArgs("finally-s3", "@finally_port"), " ")
+	got := strings.Join(tmuxShowOptionArgs("finally", "finally-s3", "@finally_port"), " ")
 	want := "-L finally show-options -v -t finally-s3 @finally_port"
 	if got != want {
 		t.Errorf("got %q want %q", got, want)
@@ -187,7 +187,7 @@ func TestAdopt_SweepsStaleTtydOnStampedPort(t *testing.T) {
 	fc.RunResults["tmux -L finally list-sessions -F #{session_name}"] = RunCallResult{Stdout: "finally-s1\n"}
 	stampedSession(fc, "s1", "a", "sh", "", "7681")
 	fc.RunResults["lsof -ti tcp:7681 -sTCP:LISTEN"] = RunCallResult{Stdout: "4242\n"}
-	fc.RunResults["ps -o comm= -p 4242"] = RunCallResult{Stdout: "/opt/homebrew/bin/ttyd\n"}
+	fc.RunResults["ps -ww -o command= -p 4242"] = RunCallResult{Stdout: "/opt/homebrew/bin/" + psView(ttydSpawnArgs(sup.socketPath, 7681, "finally-s1", true)) + "\n"}
 	fc.RunResults["kill -TERM 4242"] = RunCallResult{}
 	sup.Adopt()
 	if len(runCallsWith(fc, "kill", "-TERM 4242")) != 1 {
@@ -203,10 +203,32 @@ func TestAdopt_LeavesForeignListenerAlone(t *testing.T) {
 	fc.RunResults["tmux -L finally list-sessions -F #{session_name}"] = RunCallResult{Stdout: "finally-s1\n"}
 	stampedSession(fc, "s1", "a", "sh", "", "7681")
 	fc.RunResults["lsof -ti tcp:7681 -sTCP:LISTEN"] = RunCallResult{Stdout: "4343\n"}
-	fc.RunResults["ps -o comm= -p 4343"] = RunCallResult{Stdout: "node\n"}
+	fc.RunResults["ps -ww -o command= -p 4343"] = RunCallResult{Stdout: "node server.js\n"}
 	sup.Adopt()
 	if len(runCallsWith(fc, "kill")) != 0 {
 		t.Error("a non-ttyd process on the stamped port must never be killed")
+	}
+}
+
+// Another server's live mirror (socket `finally` under its own TMUX_TMPDIR, attached by
+// name) sits on our stamped port: it is a ttyd, but not ours, so it must survive.
+func TestAdopt_SweepSparesAnotherInstancesTtyd(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	fc.RunResults["tmux -L finally list-sessions -F #{session_name}"] = RunCallResult{Stdout: "finally-s1\n"}
+	stampedSession(fc, "s1", "a", "sh", "", "7681")
+	fc.RunResults["lsof -ti tcp:7681 -sTCP:LISTEN"] = RunCallResult{Stdout: "5555\n"}
+	// comm= is what the pre-instance sweep read: by name it is a ttyd, which is why it killed it.
+	fc.RunResults["ps -o comm= -p 5555"] = RunCallResult{Stdout: "/opt/homebrew/bin/ttyd\n"}
+	fc.RunResults["ps -ww -o command= -p 5555"] = RunCallResult{Stdout: `ttyd -i 127.0.0.1 -p 7881 -t fontSize 13 -t theme {"background":"#000000"} -t macOptionClickForcesSelection true -W tmux -L finally` + "\n"}
+	fc.RunResults["kill -TERM 5555"] = RunCallResult{}
+	fc.Ports[7681] = false
+	n, _ := sup.Adopt()
+	if len(runCallsWith(fc, "kill")) != 0 {
+		t.Errorf("another instance's ttyd must never be killed: %v", runCallsWith(fc, "kill"))
+	}
+	s, ok := sup.Get("s1")
+	if n != 1 || !ok || s.Port == 7681 {
+		t.Errorf("session must be adopted on another port, n=%d s=%+v", n, s)
 	}
 }
 

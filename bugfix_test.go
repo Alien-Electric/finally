@@ -28,32 +28,6 @@ func TestStatusSnapshot_StableNumericOrder(t *testing.T) {
 	}
 }
 
-// Bug A: `finally cleanup` only ran `tmux kill-server`, leaving orphan ttyd HTTP
-// servers alive and holding their ports. New sessions then fail PortAvailable and
-// no tab appears. Cleanup must also sweep orphan ttyd processes.
-func TestRunCleanup_SweepsOrphanTtyds(t *testing.T) {
-	fc := &FakeCommander{RunResults: map[string]RunCallResult{}}
-	runCleanup(fc)
-
-	sawKillServer := false
-	sawTtydSweep := false
-	for _, c := range fc.RunCalls {
-		joined := c.Name + " " + strings.Join(c.Args, " ")
-		if c.Name == "tmux" && strings.Contains(joined, "kill-server") {
-			sawKillServer = true
-		}
-		if c.Name != "tmux" && strings.Contains(joined, "ttyd") && strings.Contains(joined, "finally") {
-			sawTtydSweep = true
-		}
-	}
-	if !sawKillServer {
-		t.Error("cleanup must run tmux kill-server")
-	}
-	if !sawTtydSweep {
-		t.Error("cleanup must sweep orphan ttyd processes scoped to finally (none seen)")
-	}
-}
-
 // Bug B: tmux uses `-V` for its version, not `--version`. The generic checkBinary
 // hardcoded `--version`, so tmux always reported unhealthy/empty version.
 func TestCheckBinary_TmuxUsesDashV(t *testing.T) {
@@ -140,7 +114,7 @@ func TestTick_DoesNotShortCircuitReadiness(t *testing.T) {
 // prompt glyph was never found and every session timed out to the "slow" badge.
 // Readiness must capture the visible screen.
 func TestReadinessCapture_VisibleNotScrollback(t *testing.T) {
-	args := tmuxCaptureVisibleArgs("finally-s2")
+	args := tmuxCaptureVisibleArgs("finally", "finally-s2")
 	joined := strings.Join(args, " ")
 	if strings.Contains(joined, "-S") {
 		t.Errorf("readiness capture must not use scrollback (-S); got %v", args)

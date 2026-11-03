@@ -1,5 +1,10 @@
 Finally - Agent Orchestration
 
+!!! NEVER pkill / killall finally or ttyd, and NEVER `tmux kill-server` by hand: several finally
+!!! instances may be running on this machine and a pattern kill takes all of them down.
+!!! Always target ONE instance:  finally stop-server --instance <name> --apply
+!!!                              finally cleanup     --instance <name> --apply
+
 Binds 127.0.0.1 and supervises child processes (tmux + ttyd) so you can run,
 drive, and WATCH coding-agent CLIs (claude, codex, agy, grok, opencode, …) live
 in a browser — interactive by default (pass --read-only to watch only). Everything
@@ -15,9 +20,36 @@ USAGE
   finally capture [seat][flags]Print a session's current terminal output
   finally stop [seat] [flags]  Stop a session
   finally check [--json]       Check substrate (tmux/ttyd) + agent CLIs are installed/healthy
-  finally cleanup              Kill all finally-namespaced tmux sessions + orphan ttyds
+  finally stop-server --instance <name> [--apply]
+                               Stop ONE instance's server (dry-run unless --apply)
+  finally cleanup --instance <name> [--apply]
+                               Kill ONE instance's tmux sessions + ttyd mirrors (dry-run unless --apply)
 
-RUN  (finally run <seat> [--name N] [--new] [--env KEY] [--port P] [--token T])
+INSTANCES (--instance <name>, 1-32 of [a-z0-9-])
+  Several finally servers can run side by side; each is an instance with its own tmux
+  socket and ports, and none of them sees or kills another's sessions.
+    default        legacy (pre-instance) tmux socket `finally`, HTTP 8088, mirrors 7681-7780
+                   (100). No flag = this.
+    <name>         tmux socket `finally-<name>`, ports derived from the name:
+                   slot = fnv32a(name) % 1000, HTTP 18000+slot, mirrors 20000+25*slot (25 ports).
+                   e.g. chameleon -> 18029, mirrors 20725-20749; demo -> 18814, 40350-40374.
+  --port/-p, --port-base/-b, --port-count/-c override the derived values.
+  The tmux socket lives at $TMUX_TMPDIR/tmux-<uid>/<socket> (/tmp when TMUX_TMPDIR is unset).
+  Every client command (run, status, prompt, capture, stop, stop-server) takes:
+    --instance <name>  Instance to talk to (default: the legacy `default`; required
+                       for stop-server, which refuses without it).
+    --port, -p <n>     HTTP port (default 0 = derived from --instance).
+    --token, -t <str>  Bearer token if the server requires one.
+  It first GETs /status and refuses unless the server answers as that instance
+  (a server that reports no instance counts as `default`):
+    finally: 127.0.0.1:<p> answers as finally instance "Y", not "X": refusing
+  Nothing listening:
+    finally: no finally server on http://127.0.0.1:<p> — start one with `finally server --instance <name>`
+  (plain `finally server` when the target is `default`). An invalid name is refused
+  before any request. Every refusal exits 1.
+  The examples below that pass no --instance talk to the legacy `default` instance.
+
+RUN  (finally run <seat> [--name N] [--new] [--env KEY] [--instance I] [--port P] [--token T])
   Create or list an agent session. <seat> is the bare agent name (grok, claude,
   codex, agy, opencode). Each agent runs in its own configured mode — finally
   passes NO launch flags. Custom launch commands go through the server API (dev).
@@ -62,7 +94,7 @@ PROMPT  (finally prompt [seat] --content C   |   finally prompt --name N --conte
     finally prompt --name codex-Jz --content "2" --no-verify # answer a menu, no verify
 
 STATUS  (finally status [--json])
-  Show the server line (up, interactive vs read-only, boot id) then every session
+  Show the server line (up, instance, interactive vs read-only, boot id) then every session
   with its id, status/readiness, mirror URL, and exact tmux handle. Read-only —
   creates nothing. The trailing tmux:<socket>:<session> field is the literal
   `tmux -L <socket> ... -t <session>` coordinates, so you can drive the pane with
@@ -71,7 +103,7 @@ STATUS  (finally status [--json])
     --json   Emit the raw /status payload instead of the text summary.
   Example:
     finally status
-      finally server: up on http://127.0.0.1:8088  (interactive, boot Z6RdWdYe)
+      finally server: up on http://127.0.0.1:8088  (instance default, interactive, boot Z6RdWdYe)
         2 session(s):
         claude-3K  [s1]  ready/observed    http://127.0.0.1:7681  tmux:finally:finally-s1
         codex-fV   [s2]  starting/pending  http://127.0.0.1:7682  tmux:finally:finally-s2
@@ -101,28 +133,70 @@ STOP  (finally stop [seat]   |   finally stop --name N)
     finally stop grok                # the one grok seat
     finally stop --name grok-fV      # a specific seat
 
+STOP-SERVER  (finally stop-server --instance <name> [--port P] [--token T] [--apply])
+  Stop ONE instance's HTTP server. Its mirrors are detached; its agents keep running
+  (unless the server runs with --kill-on-exit) and the next
+  `finally server --instance <name>` adopts them. Dry-run unless --apply.
+  --instance is required (no flag = refusal, so a bare call never hits `default`).
+  The first line says the mode: `mode: DRY-RUN (pass --apply to execute)` or `mode: APPLY`.
+    - nothing answers      -> finally instance <name>: nothing answers on 127.0.0.1:<p>;
+                              nothing to stop   (exit 0)
+    - another instance     -> refusal, exit 1
+    - dry run              -> would: POST http://127.0.0.1:<p>/shutdown {"instance":"<name>"}
+                              (mirrors detached, agents keep running)
+    - --apply              -> POST /shutdown, then polls /status every 500ms for up to 15s:
+                              `stopped finally instance <name>` (exit 0), or exit 1 if it
+                              still answers. A server older than instances has no
+                              /shutdown: "does not support stop-server (HTTP <code>): it
+                              predates instances; stop it by pid", exit 1.
+  Under launchd (KeepAlive SuccessfulExit=false) a clean stop stays stopped.
+  Examples:
+    finally stop-server --instance demo            # dry run: what would be stopped
+    finally stop-server --instance demo --apply
+
+CLEANUP  (finally cleanup --instance <name> [--apply])
+  Kill ONE instance: `tmux -L <socket> kill-server` (every session on its socket) and
+  one `kill -TERM <pid>` per ttyd mirror attached to that socket's path. Mirrors are
+  found in ps by `tmux -S <socket path>`; nothing is ever pattern-killed, so other
+  instances and pre-instance `-L finally` mirrors are never touched. --instance is
+  required (`--instance ""` is invalid, never `default`). Dry-run unless --apply:
+    mode: DRY-RUN (pass --apply to execute)
+    would: tmux -L finally-demo kill-server   (socket /tmp/tmux-501/finally-demo)
+    would: kill -TERM 4242   # ttyd -i 127.0.0.1 -p 40350 … tmux -S /tmp/tmux-501/finally-demo
+  (`no ttyd mirror attached to <path>` when there is none). --apply prints `did:` lines
+  and ends with `finally cleanup complete: instance <name>`. `--cleanup`/`-K` is the
+  same command. It does not stop the HTTP server: use stop-server for that.
+
 SERVER FLAGS (finally server …)
+  --instance <name>            Instance to serve (no flag = the legacy `default`). Derives the tmux
+                               socket and the ports below (see INSTANCES).
   --read-only, -R              Watch-only mirror: browser tabs cannot type.
                                Default: interactive (click a tab and type).
   --interactive, -I            Browser terminals accept typing. This is the DEFAULT;
                                the flag is kept for explicitness. --read-only overrides it.
-  --port, -p <n>               HTTP server port (default 8088)
-  --port-base, -b <n>          Base port for ttyd session mirrors (default 7681)
-  --port-count, -c <n>         Number of ports in the range (default 100)
+  --port, -p <n>               HTTP server port (default: derived; 8088 for default)
+  --port-base, -b <n>          Base port for ttyd session mirrors (default: derived; 7681 for default)
+  --port-count, -c <n>         Number of ports in the range (default: derived; 100 for default, 25 named)
   --health-interval, -i <dur>  Supervision/health tick interval (default 1s)
   --readiness-timeout, -r <dur>Readiness gate timeout before a tab is marked "slow" (default 15s)
   --token, -t <str>            Optional bearer token required on every request
-  --cleanup-stale, -C          Kill sessions left on the tmux socket at startup instead of adopting them
+  --cleanup-stale, -C          Kill this instance's sessions and mirrors at startup instead of
+                               adopting them. Needs --instance (refused before binding without it)
   --kill-on-exit, -x           Kill tmux sessions (agents) when the server exits. Default: they
                                survive and the next `finally server` adopts them
+  The server binds its port FIRST. If the port is taken it adopts nothing, spawns nothing
+  and exits 1: `finally instance <n> cannot listen on 127.0.0.1:<p>: <err>; nothing
+  adopted, nothing spawned`. Once up: `finally instance <n> serving on
+  http://127.0.0.1:<p> (tmux socket <path>)`.
 
 SESSIONS OUTLIVE THE SERVER
   tmux is the registry. Every session is stamped on its tmux session (@finally_name,
   @finally_cmd, @finally_cwd, @finally_port, @finally_created). Stop, crash, or
-  upgrade `finally server`, start it again: it lists the finally tmux socket, reads
-  the stamps, rebuilds its session table, and respawns the browser mirrors. The
-  agents never pause. Closing the terminal that started the server (SIGHUP) behaves
-  the same way. Only `finally stop`, `finally cleanup`, or --kill-on-exit kill agents.
+  upgrade `finally server`, start it again with the same --instance: it lists that
+  instance's tmux socket, reads the stamps, rebuilds its session table, and respawns
+  the browser mirrors. The agents never pause. Closing the terminal that started the
+  server (SIGHUP) and `finally stop-server` behave the same way. Only `finally stop`,
+  `finally cleanup --apply`, --cleanup-stale, or --kill-on-exit kill agents.
   A reboot or logout kills the tmux server itself; after that there is nothing to
   adopt and `finally status` honestly shows 0 sessions.
 
@@ -132,7 +206,7 @@ SCROLLING AND COPYING IN A TAB
   drag copies to the clipboard. Pass CLAUDE_CODE_NO_FLICKER=0 in the session env to
   keep the classic renderer. Its conversation then stays in tmux scrollback, so
   `capture --history` sees it; in fullscreen, only the visible screen exists.
-  The finally tmux server runs with mouse on and history-limit 10000, so in other
+  Each finally tmux server runs with mouse on and history-limit 10000, so in other
   seats the wheel scrolls tmux history. Option+drag always gives a native browser
   selection (Cmd+C). A prompt first leaves tmux copy-mode, so a tab left scrolled
   back never swallows the text.
@@ -140,23 +214,24 @@ SCROLLING AND COPYING IN A TAB
 CONCEPT
   The server is the orchestrator. `finally run` makes a tmux session, types your
   `cmd` into it + Enter, and starts a ttyd that mirrors that terminal to a
-  localhost port. Open http://127.0.0.1:8088 to watch. `finally prompt` types for
-  you. `finally stop` kills it. Agents run in-place in `cwd` (the live dirty tree)
-  with your full local setup (auth, MCP, skills) and explore the repo themselves.
+  localhost port. Open the server's URL (http://127.0.0.1:8088 for `default`) to
+  watch. `finally prompt` types for you. `finally stop` kills it. Agents run in-place
+  in `cwd` (the live dirty tree) with your full local setup (auth, MCP, skills) and
+  explore the repo themselves.
 
-RUN ONE AGENT (copy/paste, one line each)
-  finally server &
-  finally run grok
-  open http://127.0.0.1:8088
-  finally prompt grok --content "what is this project?"
-  finally cleanup ; pkill -f 'finally server'
+RUN ONE AGENT (copy/paste, one line each; instance `demo` serves on 18814)
+  finally server --instance demo &
+  finally run grok --instance demo
+  open http://127.0.0.1:18814
+  finally prompt grok --instance demo --content "what is this project?"
+  finally stop-server --instance demo --apply ; finally cleanup --instance demo --apply
 
 RUN A DEBATE PHASE 0 (fan ONE prompt to N seats)
-  1. finally server &
-  2. finally run <seat> once per seat (claude, codex, agy, grok).
-  3. open http://127.0.0.1:8088 and watch.
-  4. finally prompt <seat> --content "<the same prompt>" for each seat.
-  5. finally cleanup ; pkill -f 'finally server'
+  1. finally server --instance demo &
+  2. finally run <seat> --instance demo once per seat (claude, codex, agy, grok).
+  3. open http://127.0.0.1:18814 and watch.
+  4. finally prompt <seat> --instance demo --content "<the same prompt>" for each seat.
+  5. finally stop-server --instance demo --apply ; finally cleanup --instance demo --apply
 
 GOTCHAS (per-CLI, proven)
   - grok / agy: a positional prompt (`grok "…"`) does NOT auto-submit in the TUI.
@@ -167,10 +242,11 @@ GOTCHAS (per-CLI, proven)
   - codex also runs an update-check at boot that briefly refuses stdin. `finally prompt`
     verifies delivery and resends, so this is handled automatically (you may see
     "(attempt 2)"); no action needed.
-  - `finally cleanup` kills the tmux sessions + ttyd mirrors, NOT the HTTP server you
-    backgrounded. Stop the server separately: pkill -f 'finally server' (or kill %1).
-    The reverse is also true: stopping the server does NOT kill the agents (they are
-    adopted by the next server). Want everything gone: `finally cleanup` first.
+  - `finally cleanup --instance <name> --apply` kills that instance's tmux sessions +
+    ttyd mirrors, NOT its HTTP server: `finally stop-server --instance <name> --apply`
+    stops the server. The reverse is also true: stopping the server does NOT kill the
+    agents (the next server of that instance adopts them). Want everything gone:
+    stop-server, then cleanup.
   - Interactive is the default — click into a tab and type (e.g. answer an agent's
     permission menu). Pass --read-only for a watch-only mirror (tabs cannot type).
 
@@ -183,10 +259,19 @@ the binary and printed by `finally` / `finally --help`. Everything BELOW it is t
 HTTP API reference — for development only, NEVER shown in the CLI help. Do not
 remove or reorder the `~~~|||~~~` line.
 
-HTTP API (all on 127.0.0.1; POST/DELETE require Content-Type: application/json
-and an Origin/Sec-Fetch-Site that is localhost — CSRF guard)
+HTTP API (all on 127.0.0.1; POST/DELETE require Content-Type: application/json;
+an Origin, if present, must be localhost, and Sec-Fetch-Site cross-site is refused — CSRF guard)
   GET    /                     The dynamic tab page (watch all sessions)
-  GET    /status               JSON snapshot of all sessions
+  GET    /status               {"instance":"<name>","sessions":[…],"boot_id":"…","writable":bool}
+                               A server without "instance" predates instances: treat it as default.
+  POST   /shutdown             Body {"instance":"<name>"} (unknown fields refused). Stops this
+                               server only if <name> is its own instance:
+                               -> 200 {"stopping":true,"instance":"<name>"}, then mirrors are
+                                  detached and the server exits 0 (agents keep running
+                                  unless the server runs with --kill-on-exit)
+                               -> 409 {"error":"this is finally instance \"A\", not \"B\""}
+                               403 forbidden (Host/token/Content-Type/Origin), 400 bad body.
+                               A pre-instance server has no such route (405).
   GET    /sessions             JSON list of all sessions
   GET    /sessions/{id}        JSON for one session
   POST   /sessions             Create a session. Body:
@@ -202,16 +287,17 @@ and an Origin/Sec-Fetch-Site that is localhost — CSRF guard)
   DELETE /sessions/{id}        Stop + remove a session
   GET    /check                Same checks as `finally check`, as JSON
 
-RAW API — RUN ONE AGENT (curl, equivalent to the CLI recipe above)
-  ./finally server &
-  curl -X POST http://127.0.0.1:8088/sessions -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:8088' -d '{"name":"grok","cmd":"grok","cwd":"/path/to/project"}'
-  open http://127.0.0.1:8088
-  curl -X POST http://127.0.0.1:8088/sessions/s1/keys -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:8088' -d '{"text":"what is 2+2?","enter":true}'
-  ./finally cleanup ; pkill -f 'finally server'
+RAW API — RUN ONE AGENT (curl, equivalent to the CLI recipe above; instance demo = 18814)
+  ./finally server --instance demo &
+  curl -X POST http://127.0.0.1:18814/sessions -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:18814' -d '{"name":"grok","cmd":"grok","cwd":"/path/to/project"}'
+  open http://127.0.0.1:18814
+  curl -X POST http://127.0.0.1:18814/sessions/s1/keys -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:18814' -d '{"text":"what is 2+2?","enter":true}'
+  curl -X POST http://127.0.0.1:18814/shutdown -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:18814' -d '{"instance":"demo"}'
+  ./finally cleanup --instance demo --apply
 
 RAW API — RUN A DEBATE PHASE 0 (fan ONE prompt to N seats)
-  1. ./finally server &
+  1. ./finally server --instance demo &
   2. POST /sessions once per seat (claude, codex, agy, grok) — note each returned id.
-  3. open http://127.0.0.1:8088 and watch.
+  3. open http://127.0.0.1:18814 and watch.
   4. POST the SAME {"text":<prompt>,"enter":true} to each /sessions/{id}/keys.
-  5. ./finally cleanup ; pkill -f 'finally server'
+  5. POST /shutdown {"instance":"demo"}, then ./finally cleanup --instance demo --apply

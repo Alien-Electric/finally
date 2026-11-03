@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -121,6 +122,18 @@ type apiClient struct {
 	http  *http.Client
 }
 
+// notAnsweringError: nothing answered on the client's base URL. instance, when
+// set and not `default`, goes into the hint: a bare `finally server` starts default.
+type notAnsweringError struct{ base, instance string }
+
+func (e *notAnsweringError) Error() string {
+	start := "finally server"
+	if e.instance != "" && e.instance != "default" {
+		start += " --instance " + e.instance
+	}
+	return fmt.Sprintf("no finally server on %s — start one with `%s`", e.base, start)
+}
+
 func newAPIClient(port int, token string) *apiClient {
 	return &apiClient{
 		base:  fmt.Sprintf("http://127.0.0.1:%d", port),
@@ -149,36 +162,74 @@ func (c *apiClient) do(method, path string, body any) ([]byte, int, error) {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("no finally server on %s — start one with `finally server`", c.base)
+		return nil, 0, &notAnsweringError{base: c.base}
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(resp.Body)
 	return data, resp.StatusCode, nil
 }
 
-func (c *apiClient) sessions() ([]statusView, error) {
-	data, code, err := c.do("GET", "/sessions", nil)
-	if err != nil {
-		return nil, err
-	}
-	if code != 200 {
-		return nil, fmt.Errorf("list sessions failed: %s", strings.TrimSpace(string(data)))
-	}
-	var wrap struct {
-		Sessions []statusView `json:"sessions"`
-	}
-	if err := json.Unmarshal(data, &wrap); err != nil {
-		return nil, err
-	}
-	return wrap.Sessions, nil
-}
-
 // serverStatus is the /status payload: every session plus server-level facts
 // (the boot id and whether browser tabs are writable / interactive).
 type serverStatus struct {
+	Instance string       `json:"instance"`
 	Sessions []statusView `json:"sessions"`
 	BootID   string       `json:"boot_id"`
 	Writable bool         `json:"writable"`
+}
+
+// target is which finally instance a client command talks to.
+type target struct {
+	Instance string
+	Port     int
+	Token    string
+}
+
+// addTargetFlags registers --instance, --port/-p and --token/-t on fs.
+func addTargetFlags(fs *flag.FlagSet) *target {
+	t := &target{}
+	fs.StringVar(&t.Instance, "instance", "default", "finally instance to talk to (default = the legacy server on 8088)")
+	fs.IntVarP(&t.Port, "port", "p", 0, "Supervisor HTTP port (0 = derived from --instance)")
+	fs.StringVarP(&t.Token, "token", "t", "", "Bearer token if the server requires one")
+	return t
+}
+
+// port is the explicit --port, else the instance's derived port. An invalid
+// instance name is an error either way.
+func (t target) port() (int, error) {
+	ic, err := resolveInstance(t.Instance)
+	if err != nil {
+		return 0, err
+	}
+	if t.Port != 0 {
+		return t.Port, nil
+	}
+	return ic.Port, nil
+}
+
+// connect GETs /status and refuses unless the server is the target instance. A
+// server that reports no instance predates instances and counts as `default`.
+func connect(t target) (*apiClient, serverStatus, error) {
+	port, err := t.port()
+	if err != nil {
+		return nil, serverStatus{}, err
+	}
+	c := newAPIClient(port, t.Token)
+	st, err := c.status()
+	var gone *notAnsweringError
+	if errors.As(err, &gone) {
+		gone.instance = t.Instance
+	}
+	if err != nil {
+		return nil, serverStatus{}, err
+	}
+	if st.Instance == "" {
+		st.Instance = "default"
+	}
+	if st.Instance != t.Instance {
+		return nil, serverStatus{}, fmt.Errorf("127.0.0.1:%d answers as finally instance %q, not %q: refusing", port, st.Instance, t.Instance)
+	}
+	return c, st, nil
 }
 
 func (c *apiClient) status() (serverStatus, error) {
@@ -318,7 +369,7 @@ func renderStatus(base string, st serverStatus) string {
 		mode = "interactive"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "finally server: up on %s  (%s, boot %s)\n", base, mode, st.BootID)
+	fmt.Fprintf(&b, "finally server: up on %s  (instance %s, %s, boot %s)\n", base, st.Instance, mode, st.BootID)
 	if len(st.Sessions) == 0 {
 		b.WriteString("  no sessions\n")
 		return b.String()
@@ -349,8 +400,7 @@ func runRunCommand(args []string) {
 	newSession := fs.Bool("new", false, "Always create a new session")
 	dir := fs.StringP("dir", "d", launchDir, "Working directory the agent runs in (its cwd). Defaults to the folder finally was launched from")
 	envKeys := fs.StringSliceP("env", "e", nil, "Env var name(s) to forward from your shell into the agent (repeatable or comma-separated)")
-	port := fs.IntP("port", "p", 8088, "Supervisor HTTP port")
-	token := fs.StringP("token", "t", "", "Bearer token if the server requires one")
+	tg := addTargetFlags(fs)
 	fs.Parse(args)
 
 	cmd := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -362,12 +412,11 @@ func runRunCommand(args []string) {
 	}
 	typ := seatType(cmd)
 
-	client := newAPIClient(*port, *token)
-	views, err := client.sessions()
+	client, st, err := connect(*tg)
 	if err != nil {
 		fail(err.Error())
 	}
-	existing := openSessionsOfType(views, typ)
+	existing := openSessionsOfType(st.Sessions, typ)
 
 	if !*newSession && len(existing) > 0 {
 		fmt.Printf("%d open %q session(s):\n", len(existing), typ)
@@ -403,13 +452,11 @@ func runRunCommand(args []string) {
 // runStatusCommand implements `finally status`: server status + every session.
 func runStatusCommand(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
-	port := fs.IntP("port", "p", 8088, "Supervisor HTTP port")
-	token := fs.StringP("token", "t", "", "Bearer token if the server requires one")
+	tg := addTargetFlags(fs)
 	jsonOut := fs.BoolP("json", "j", false, "Output raw JSON instead of the text summary")
 	fs.Parse(args)
 
-	client := newAPIClient(*port, *token)
-	st, err := client.status()
+	client, st, err := connect(*tg)
 	if err != nil {
 		fail(err.Error())
 	}
@@ -418,7 +465,7 @@ func runStatusCommand(args []string) {
 		fmt.Println(string(buf))
 		return
 	}
-	fmt.Print(renderStatus(fmt.Sprintf("http://127.0.0.1:%d", *port), st))
+	fmt.Print(renderStatus(client.base, st))
 }
 
 // runPromptCommand implements `finally prompt [seat-type] --name N --content C`.
@@ -427,8 +474,7 @@ func runPromptCommand(args []string) {
 	name := fs.String("name", "", "Exact session name to prompt")
 	content := fs.String("content", "", "Prompt text to send (required)")
 	noVerify := fs.Bool("no-verify", false, "Fire-and-forget: skip verify-after-send. Use for menu answers (e.g. --content 2) that don't echo as text")
-	port := fs.IntP("port", "p", 8088, "Supervisor HTTP port")
-	token := fs.StringP("token", "t", "", "Bearer token if the server requires one")
+	tg := addTargetFlags(fs)
 	fs.Parse(args)
 
 	positional := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -439,12 +485,11 @@ func runPromptCommand(args []string) {
 		fail("--content is required")
 	}
 
-	client := newAPIClient(*port, *token)
-	views, err := client.sessions()
+	client, st, err := connect(*tg)
 	if err != nil {
 		fail(err.Error())
 	}
-	id, err := resolveTargetSession(views, positional, *name)
+	id, err := resolveTargetSession(st.Sessions, positional, *name)
 	if err != nil {
 		fail(err.Error())
 	}
@@ -468,8 +513,7 @@ func runCaptureCommand(args []string) {
 	lines := fs.IntP("lines", "n", 0, "Only the last N lines (default: full visible pane)")
 	history := fs.Bool("history", false, "Include scrollback, not just the visible pane")
 	ansi := fs.Bool("ansi", false, "Keep colour and dim attributes (tmux -e); dim text in the input box is a suggestion, not typing")
-	port := fs.IntP("port", "p", 8088, "Supervisor HTTP port")
-	token := fs.StringP("token", "t", "", "Bearer token if the server requires one")
+	tg := addTargetFlags(fs)
 	fs.Parse(args)
 
 	positional := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -477,12 +521,11 @@ func runCaptureCommand(args []string) {
 		fail("pass either a seat-type arg (e.g. `finally capture grok`) or --name, not both")
 	}
 
-	client := newAPIClient(*port, *token)
-	views, err := client.sessions()
+	client, st, err := connect(*tg)
 	if err != nil {
 		fail(err.Error())
 	}
-	id, err := resolveTargetSession(views, positional, *name)
+	id, err := resolveTargetSession(st.Sessions, positional, *name)
 	if err != nil {
 		fail(err.Error())
 	}
@@ -499,8 +542,7 @@ func runCaptureCommand(args []string) {
 func runStopCommand(args []string) {
 	fs := flag.NewFlagSet("stop", flag.ExitOnError)
 	name := fs.String("name", "", "Exact session name to stop")
-	port := fs.IntP("port", "p", 8088, "Supervisor HTTP port")
-	token := fs.StringP("token", "t", "", "Bearer token if the server requires one")
+	tg := addTargetFlags(fs)
 	fs.Parse(args)
 
 	positional := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -508,12 +550,11 @@ func runStopCommand(args []string) {
 		fail("pass either a seat-type arg (e.g. `finally stop grok`) or --name, not both")
 	}
 
-	client := newAPIClient(*port, *token)
-	views, err := client.sessions()
+	client, st, err := connect(*tg)
 	if err != nil {
 		fail(err.Error())
 	}
-	id, err := resolveTargetSession(views, positional, *name)
+	id, err := resolveTargetSession(st.Sessions, positional, *name)
 	if err != nil {
 		fail(err.Error())
 	}
@@ -521,4 +562,83 @@ func runStopCommand(args []string) {
 		fail(err.Error())
 	}
 	fmt.Printf("stopped %s\n", id)
+}
+
+// stopServer asks the server to stop as instance (POST /shutdown), then polls
+// /status every `every`, up to polls times, until nothing answers.
+func stopServer(c *apiClient, instance string, polls int, every time.Duration) error {
+	addr := strings.TrimPrefix(c.base, "http://")
+	data, code, err := c.do("POST", "/shutdown", map[string]string{"instance": instance})
+	if err != nil {
+		return err
+	}
+	switch code {
+	case http.StatusOK:
+	case http.StatusConflict:
+		var e struct {
+			Error string `json:"error"`
+		}
+		json.Unmarshal(data, &e)
+		return fmt.Errorf("%s refused to stop: %s", addr, e.Error)
+	default:
+		return fmt.Errorf("%s does not support stop-server (HTTP %d): it predates instances; stop it by pid", addr, code)
+	}
+	for i := 0; i < polls; i++ {
+		time.Sleep(every)
+		if _, _, err := c.do("GET", "/status", nil); err != nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("finally instance %s still answers on %s after %s", instance, addr, time.Duration(polls)*every)
+}
+
+// stopServerCmd implements `finally stop-server --instance N [--apply]`: dry-run
+// unless --apply, and only ever stops the named instance.
+func stopServerCmd(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("stop-server", flag.ContinueOnError)
+	tg := addTargetFlags(fs)
+	apply := fs.Bool("apply", false, "Stop the server (default: dry-run, print what would happen)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !fs.Changed("instance") {
+		return fmt.Errorf("stop-server needs --instance <name> (default is the legacy server)")
+	}
+	port, err := tg.port()
+	if err != nil {
+		return err
+	}
+	if *apply {
+		fmt.Fprintln(out, "mode: APPLY")
+	} else {
+		fmt.Fprintln(out, "mode: DRY-RUN (pass --apply to execute)")
+	}
+	c, _, err := connect(*tg)
+	var gone *notAnsweringError
+	if errors.As(err, &gone) {
+		fmt.Fprintf(out, "finally instance %s: nothing answers on 127.0.0.1:%d; nothing to stop\n", tg.Instance, port)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !*apply {
+		fmt.Fprintf(out, "would: POST %s/shutdown {\"instance\":%q}  (mirrors detached, agents keep running)\n", c.base, tg.Instance)
+		return nil
+	}
+	if err := stopServer(c, tg.Instance, 30, 500*time.Millisecond); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "stopped finally instance %s\n", tg.Instance)
+	return nil
+}
+
+// runStopServerCommand is `finally stop-server`; exit 1 on any refusal.
+func runStopServerCommand(args []string) {
+	if err := stopServerCmd(args, os.Stdout); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		fail(err.Error())
+	}
 }
