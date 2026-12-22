@@ -20,9 +20,21 @@ func TestCheckEntry_InstalledButUnhealthy(t *testing.T) {
 
 func TestCheckAll_OrderAndCount(t *testing.T) {
 	_ = agents
-	if len(agents) != 5 {
-		t.Errorf("expected 5 agents, got %d", len(agents))
+	if len(agents) != 6 {
+		t.Errorf("expected 6 agents, got %d", len(agents))
 	}
+}
+
+func TestAgents_IncludePi(t *testing.T) {
+	for _, a := range agents {
+		if a.Name == "pi" {
+			if a.Bin != "pi" {
+				t.Errorf("pi must be checked through the pi binary, got %q", a.Bin)
+			}
+			return
+		}
+	}
+	t.Error("pi must be among the agents finally checks")
 }
 
 func TestAuthHint(t *testing.T) {

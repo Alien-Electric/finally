@@ -6,7 +6,7 @@ Finally - Agent Orchestration
 !!!                              finally cleanup     --instance <name> --apply
 
 Binds 127.0.0.1 and supervises child processes (tmux + ttyd) so you can run,
-drive, and WATCH coding-agent CLIs (claude, codex, agy, grok, opencode, …) live
+drive, and WATCH coding-agent CLIs (claude, codex, agy, grok, opencode, pi, …) live
 in a browser — interactive by default (pass --read-only to watch only). Everything
 you need is a `finally` command.
 
@@ -53,7 +53,7 @@ INSTANCES (--instance <name>, 1-32 of [a-z0-9-])
 
 RUN  (finally run <seat> [--name N] [--new] [--env KEY] [--instance I] [--port P] [--token T])
   Create or list an agent session. <seat> is the bare agent name (grok, claude,
-  codex, agy, opencode). Each agent runs in its own configured mode — finally
+  codex, agy, opencode, pi). Each agent runs in its own configured mode — finally
   passes NO launch flags. Custom launch commands go through the server API (dev).
     --name N   Session name. Default: <cmd>-<2 random chars> (e.g. grok-3K, grok-fV).
     --new      Always create a new session.
@@ -74,6 +74,7 @@ RUN  (finally run <seat> [--name N] [--new] [--env KEY] [--instance I] [--port P
     finally run grok --new           # force a second seat (grok-fV)
     finally run grok --name reviewer # explicit name
     finally run opencode             # auto-forwards $EUROUTER_API_KEY
+    finally run pi                   # Pi with its own configured provider and model
     finally run codex --env OPENAI_API_KEY,HTTPS_PROXY
 
 PROMPT  (finally prompt [seat] --content C   |   finally prompt --name N --content C)

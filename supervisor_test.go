@@ -27,6 +27,40 @@ func newFakeSupervisor() (*Supervisor, *FakeCommander) {
 	return sup, fc
 }
 
+// newReadinessSupervisor is newFakeSupervisor with the readiness gate switched on.
+func newReadinessSupervisor() (*Supervisor, *FakeCommander) {
+	sup, fc := newFakeSupervisor()
+	sup.readinessTimeout = 2 * time.Second
+	sup.readinessPoll = time.Millisecond
+	return sup, fc
+}
+
+// awaitReadiness waits until the session leaves pending, for two seconds at most.
+func awaitReadiness(sup *Supervisor, id string) Readiness {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		sup.mu.Lock()
+		readiness := sup.sessions[id].Readiness
+		sup.mu.Unlock()
+		if readiness != ReadinessPending || time.Now().After(deadline) {
+			return readiness
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestCreate_PiSeatReadinessObservedOnItsInputBox(t *testing.T) {
+	sup, fc := newReadinessSupervisor()
+	fc.RunResults["tmux -L finally capture-pane -p -t =finally-s1:0.0"] = RunCallResult{Stdout: piReadyScreen}
+	s, err := sup.Create("pi-EF", "pi", "", nil, "")
+	if err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if got := awaitReadiness(sup, s.ID); got != ReadinessObserved {
+		t.Errorf("a pi seat showing its input box must be observed ready, got %s", got)
+	}
+}
+
 func setupSession(fc *FakeCommander, sup *Supervisor, t *testing.T, id string) {
 	sess := &Session{
 		ID:        id,

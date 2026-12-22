@@ -60,3 +60,12 @@ func TestHelpText_DocumentsInstancesCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestHelpText_NamesPiAsASeat(t *testing.T) {
+	help := helpText()
+	for _, want := range []string{"claude, codex, agy, grok, opencode, pi", "finally run pi"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("help must name pi as a seat: missing %q", want)
+		}
+	}
+}

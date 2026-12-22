@@ -281,3 +281,18 @@ func TestAdopt_NoTmuxServer_DoesNotStartOne(t *testing.T) {
 		t.Errorf("adopt must not start a tmux server when none runs: %v", fc.RunCalls)
 	}
 }
+
+// A restarted server adopts a running pi seat: it reads readiness the same way
+// as for a freshly created one.
+func TestAdopt_PiSeatReadinessObservedOnItsInputBox(t *testing.T) {
+	sup, fc := newReadinessSupervisor()
+	fc.RunResults["tmux -L finally list-sessions -F #{session_name}"] = RunCallResult{Stdout: "finally-s1\n"}
+	stampedSession(fc, "s1", "pi-EF", "pi --provider x", "/repo/a", "7681")
+	fc.RunResults["tmux -L finally capture-pane -p -t =finally-s1:0.0"] = RunCallResult{Stdout: piReadyScreen}
+	if n, err := sup.Adopt(); err != nil || n != 1 {
+		t.Fatalf("adopt: n=%d err=%v", n, err)
+	}
+	if got := awaitReadiness(sup, "s1"); got != ReadinessObserved {
+		t.Errorf("an adopted pi seat showing its input box must be observed ready, got %s", got)
+	}
+}

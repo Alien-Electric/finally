@@ -128,6 +128,18 @@ func TestRunCheck_WritesJSON(t *testing.T) {
 	}
 }
 
+func TestRunCheck_ReportsPi(t *testing.T) {
+	fc := &FakeCommander{
+		LookPaths:  map[string]string{"pi": "/opt/homebrew/bin/pi"},
+		RunResults: map[string]RunCallResult{"pi --version": {Stdout: "1.10.0\n", Exit: 0}},
+	}
+	var buf bytes.Buffer
+	runCheck(fc, &buf, false)
+	if !strings.Contains(buf.String(), "✅ pi (pi): 1.10.0 — /opt/homebrew/bin/pi") {
+		t.Errorf("check must report pi as healthy with its version and path:\n%s", buf.String())
+	}
+}
+
 // cleanupFake answers `ps` with our mirror (pid 4242, attached to path), another server's,
 // a legacy `-L finally` one and another instance's `-S …/finally-x` mirror.
 func cleanupFake(path string) *FakeCommander {

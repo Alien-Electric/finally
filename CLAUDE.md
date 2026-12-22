@@ -3,7 +3,7 @@
 
 # finally
 
-A localhost process-supervisor for agent-CLI terminal tabs. Binds `127.0.0.1`, serves an HTTP JSON API + one dynamic tab page, and supervises child processes (tmux + ttyd) with explicit, test-backed guarantees.
+Finally, an agentic code harness (CLI) orchestrator. Binds `127.0.0.1`, serves an HTTP JSON API + one dynamic tab page, and supervises child processes (tmux + ttyd) with explicit, test-backed guarantees.
 
 ## Preconditions
 

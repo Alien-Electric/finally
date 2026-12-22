@@ -27,6 +27,7 @@ var agents = []struct {
 	{"agy", "agy", "AGY_API_KEY"},
 	{"grok", "grok", "XAI_API_KEY"},
 	{"opencode", "opencode", ""},
+	{"pi", "pi", ""},
 }
 
 func checkAgent(cmd Commander, entry struct{ Name, Bin, AuthHint string }) CheckResult {

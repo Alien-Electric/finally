@@ -186,10 +186,7 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 	}
 	s.ttyd = ttydProc
 	s.creating = false
-	markers := defaultPromptMarkers
-	if s.ReadyMarker != "" {
-		markers = []string{s.ReadyMarker}
-	}
+	markers := readinessMarkers(cmdStr, s.ReadyMarker)
 	if sup.readinessTimeout <= 0 || sup.readinessPoll <= 0 {
 		s.MarkReadinessTimedOut()
 		sup.mu.Unlock()
@@ -356,7 +353,7 @@ func (sup *Supervisor) adoptSession(id string) bool {
 		return true
 	}
 	sup.mu.Unlock()
-	go sup.readinessPollLoop(id, sessionName, defaultPromptMarkers)
+	go sup.readinessPollLoop(id, sessionName, readinessMarkers(cmdStr, ""))
 	return true
 }
 
