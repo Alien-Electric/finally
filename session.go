@@ -46,6 +46,10 @@ type Session struct {
 	TerminalAt   time.Time
 	generation   int64
 	creating     bool
+	// tmuxStarted is set by Create once `tmux new-session` returned. Until then the
+	// health tick must not ask tmux about the session: has-session would answer 1
+	// and the tick would mark a session dead that was never born.
+	tmuxStarted bool
 }
 
 func (s *Session) TmuxAlive() bool {

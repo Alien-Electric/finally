@@ -138,6 +138,10 @@ func (sup *Supervisor) Create(name, cmdStr, cwd string, env []string, readyMarke
 		return nil, fmt.Errorf("tmux new-session failed: exit=%d err=%v", exit, err)
 	}
 
+	sup.mu.Lock()
+	session.tmuxStarted = true
+	sup.mu.Unlock()
+
 	sup.stampSession(sessionName, name, cmdStr, cwd, port, session.CreatedAt)
 
 	sendKeysCtx, sendKeysCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -751,7 +755,7 @@ func (sup *Supervisor) reapTerminal(now time.Time) {
 func (sup *Supervisor) tickSession(s *Session) {
 	sup.mu.Lock()
 	s2, ok := sup.sessions[s.ID]
-	if !ok || s2.Status.IsTerminal() {
+	if !ok || s2.Status.IsTerminal() || (s2.creating && !s2.tmuxStarted) {
 		sup.mu.Unlock()
 		return
 	}

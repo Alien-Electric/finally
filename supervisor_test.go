@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -207,6 +208,39 @@ func TestCreate_CommandDiesDuringCreateStillReportsTerminated(t *testing.T) {
 		if p.Alive() {
 			t.Errorf("ttyd #%d still alive after the session died during creation", i)
 		}
+	}
+}
+
+// newSessionRaceCommander lands a health tick inside `tmux new-session`, while the
+// session is registered but tmux does not know it yet (has-session answers 1), the
+// "session terminated during creation" seen in real use on 2026-12-18.
+type newSessionRaceCommander struct {
+	*FakeCommander
+	sup *Supervisor
+}
+
+// Run delegates to the fake; on new-session it first runs one tick that finds no tmux session.
+func (rc *newSessionRaceCommander) Run(ctx context.Context, name string, args ...string) (string, string, int, error) {
+	for _, a := range args {
+		if a == "new-session" {
+			key := "tmux -L finally has-session -t =finally-s1"
+			rc.FakeCommander.RunResults[key] = RunCallResult{Exit: 1}
+			rc.sup.Tick()
+			delete(rc.FakeCommander.RunResults, key)
+		}
+	}
+	return rc.FakeCommander.Run(ctx, name, args...)
+}
+
+func TestCreate_HealthTickBeforeTmuxSessionExistsDoesNotKillCreate(t *testing.T) {
+	sup, fc := newFakeSupervisor()
+	sup.cmd = &newSessionRaceCommander{FakeCommander: fc, sup: sup}
+	s, err := sup.Create("test", "echo hello", "", nil, "")
+	if err != nil {
+		t.Fatalf("a tick that ran before tmux new-session finished must not fail Create: %v", err)
+	}
+	if s.Status.IsTerminal() {
+		t.Errorf("session marked %s by a tick that ran before its tmux session existed", s.Status)
 	}
 }
 
